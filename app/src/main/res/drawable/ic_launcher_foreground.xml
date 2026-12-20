@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left Zone 1 bar -->
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M24,28h8v52h-8z" />
+    <!-- Right Zone 2 bar -->
+    <path
+        android:fillColor="#FF9100"
+        android:pathData="M76,28h8v52h-8z" />
+    <!-- Motion ball -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,54m-11,0a11,11 0,1 1,22 0a11,11 0,1 1,-22 0" />
+    <!-- Speed trail -->
+    <path
+        android:fillColor="#6600E5FF"
+        android:pathData="M34,49h12v10h-12z" />
+</vector>

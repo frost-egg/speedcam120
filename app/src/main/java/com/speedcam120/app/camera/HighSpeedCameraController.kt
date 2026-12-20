@@ -37,12 +37,12 @@ import kotlin.math.abs
  * Camera2 High-Speed controller targeting 120fps / 240fps on Samsung Galaxy & Pixel devices.
  *
  * Strategy order:
- *  A) CameraConstrainedHighSpeedCaptureSession + ImageReader(YUV_420_888)
- *     (fastest zero-copy path on devices that allow YUV in constrained HS sessions)
- *  B) CameraConstrainedHighSpeedCaptureSession + Dual SurfaceTexture (Preview + EGL14/GLES20 160x90 Luma)
- *     (Samsung Galaxy workaround: many Samsung HALs reject YUV_420_888 in HS sessions
- *      and ONLY accept SurfaceTexture/MediaRecorder PRIVATE surfaces!)
- *  C) Standard CameraCaptureSession fallback (60fps -> 30fps) with full failure diagnostic string.
+ *  1) GL1: CameraConstrainedHighSpeedCaptureSession with ONLY ONE SurfaceTexture (glInputSurface).
+ *     - Fixes Samsung Galaxy IllegalArgumentException when passing two SurfaceTexture surfaces!
+ *     - Renders every frame at 120/240fps to a 160x90 grayscale Pbuffer -> glReadPixels luma.
+ *     - Renders color preview to TextureView's EGLWindowSurface throttled to ~30fps.
+ *  2) YUV: CameraConstrainedHighSpeedCaptureSession with Preview + ImageReader(YUV_420_888).
+ *  3) STD: Standard CameraCaptureSession fallback (60fps -> 30fps) with full error diagnostic text.
  */
 class HighSpeedCameraController(
     private val context: Context,
@@ -53,10 +53,6 @@ class HighSpeedCameraController(
     private val onError: (message: String) -> Unit
 ) {
 
-    /**
-     * Optional callback invoked when Strategy B (EGL14/GLES20 dual SurfaceTexture HS mode) is active.
-     * Delivers downscaled grayscale luma bytes (160x90) and hardware nanosecond timestamp.
-     */
     var onLumaFrameAvailable: ((luma: ByteArray, width: Int, height: Int, timestampNs: Long) -> Unit)? = null
 
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -69,19 +65,25 @@ class HighSpeedCameraController(
     private var imageReader: ImageReader? = null
     private var previewSurface: Surface? = null
 
-    // EGL14 / GLES20 resources for Strategy B (Samsung HS SurfaceTexture-only path)
+    // EGL14 / GLES20 resources for single-surface HS mode (GL1)
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
-    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
-    private var glProgram: Int = 0
+    private var eglPbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var eglPreviewSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var glGrayProgram: Int = 0
+    private var glColorProgram: Int = 0
     private var oesTextureId: Int = 0
     private var glInputTexture: SurfaceTexture? = null
     private var glInputSurface: Surface? = null
+    private val stMatrix = FloatArray(16)
+    private val queryDim = IntArray(1)
+
     private val glWidth = 160
     private val glHeight = 90
     private val glReadBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(glWidth * glHeight * 4).order(ByteOrder.nativeOrder())
     private val glLumaBytes = ByteArray(glWidth * glHeight)
+    private var glFrameCounter = 0
 
     private var activeCameraId: String? = null
     private var activeSize: Size = Size(1280, 720)
@@ -94,14 +96,13 @@ class HighSpeedCameraController(
     private var hsAttemptIndex = 0
     private var currentModeLabel: String = ""
 
-    // FPS counter state (updated on camera background thread)
     private var frameCounter = 0
     private var fpsWindowStartMs = 0L
 
     private data class HsAttempt(
         val size: Size,
         val range: Range<Int>,
-        val useGlSurfaceTexture: Boolean
+        val useSingleGlSurface: Boolean
     )
 
     fun startBackgroundThread() {
@@ -139,8 +140,7 @@ class HighSpeedCameraController(
             val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             onSensorOrientation(sensorOrientation)
 
-            val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            if (map == null) {
+            val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: run {
                 onError("카메라 스트림 구성 정보를 읽을 수 없습니다.")
                 return
             }
@@ -207,18 +207,10 @@ class HighSpeedCameraController(
     }
 
     private fun releaseSessionSurfaces() {
-        try {
-            imageReader?.close()
-        } catch (_: Exception) {
-        }
+        try { imageReader?.close() } catch (_: Exception) {}
         imageReader = null
-
-        try {
-            previewSurface?.release()
-        } catch (_: Exception) {
-        }
+        try { previewSurface?.release() } catch (_: Exception) {}
         previewSurface = null
-
         releaseGlResources()
     }
 
@@ -228,10 +220,9 @@ class HighSpeedCameraController(
     ): List<HsAttempt> {
         val candidates = hsRanges
             .filter { it.upper >= 120 }
+            .distinctBy { "${it.lower}-${it.upper}" }
             .sortedWith(
                 compareByDescending<Range<Int>> {
-                    // Prioritize 120fps first (far brighter indoors & more stable on Galaxy),
-                    // then 240fps, and prefer fixed ranges [120,120] over [30,120].
                     when {
                         it.upper == 120 -> 300
                         it.upper >= 240 -> 240
@@ -242,14 +233,13 @@ class HighSpeedCameraController(
                     .thenByDescending { it.lower }
             )
 
-        val rawPairs = mutableListOf<Pair<Size, Range<Int>>>()
+        val uniquePairs = linkedMapOf<String, Pair<Size, Range<Int>>>()
         for (range in candidates) {
             val sizes = try {
                 map.getHighSpeedVideoSizesFor(range)?.toList() ?: emptyList()
             } catch (_: Exception) {
                 emptyList()
             }
-            // Prefer 1280x720, then smaller sizes (faster), then 1920x1080.
             val sortedSizes = sizes.sortedBy {
                 val px = it.width * it.height
                 when {
@@ -259,22 +249,20 @@ class HighSpeedCameraController(
                 }
             }
             for (s in sortedSizes.take(2)) {
-                rawPairs.add(s to range)
+                val key = "${s.width}x${s.height}@${range.lower}-${range.upper}"
+                uniquePairs.putIfAbsent(key, s to range)
             }
         }
 
+        val pairs = uniquePairs.values.toList()
         val attempts = mutableListOf<HsAttempt>()
-        // If caller wired onLumaFrameAvailable, try Samsung-friendly dual SurfaceTexture (GL) path FIRST
-        // after trying the top YUV size, OR try GL first directly so Samsung succeeds instantaneously!
-        val hasGlListener = onLumaFrameAvailable != null
-        if (hasGlListener) {
-            for ((s, r) in rawPairs.take(4)) {
-                attempts.add(HsAttempt(s, r, useGlSurfaceTexture = true))
+        if (onLumaFrameAvailable != null) {
+            for ((s, r) in pairs.take(4)) {
+                attempts.add(HsAttempt(s, r, useSingleGlSurface = true))
             }
         }
-        // Try standard YUV_420_888 constrained HS session as well.
-        for ((s, r) in rawPairs.take(4)) {
-            attempts.add(HsAttempt(s, r, useGlSurfaceTexture = false))
+        for ((s, r) in pairs.take(3)) {
+            attempts.add(HsAttempt(s, r, useSingleGlSurface = false))
         }
         return attempts
     }
@@ -284,13 +272,156 @@ class HighSpeedCameraController(
             val attempt = hsAttempts[hsAttemptIndex++]
             activeSize = attempt.size
             activeRange = attempt.range
-            if (attempt.useGlSurfaceTexture) {
-                tryGlHighSpeedSession(camera, surfaceTexture, attempt)
+            if (attempt.useSingleGlSurface) {
+                trySingleGlHighSpeedSession(camera, surfaceTexture, attempt)
             } else {
                 tryYuvHighSpeedSession(camera, surfaceTexture, attempt)
             }
         } else {
             fallbackToStandard(camera, surfaceTexture)
+        }
+    }
+
+    /**
+     * Single-surface GL High-Speed mode:
+     * Feeds ONLY ONE SurfaceTexture (glInputSurface) into CameraConstrainedHighSpeedCaptureSession.
+     * Avoids Samsung Galaxy IllegalArgumentException caused by passing 2 SurfaceTexture surfaces!
+     */
+    private fun trySingleGlHighSpeedSession(
+        camera: CameraDevice,
+        previewTexture: SurfaceTexture,
+        attempt: HsAttempt
+    ) {
+        val handler = backgroundHandler ?: return
+        releaseSessionSurfaces()
+
+        val tag = "GL1 ${attempt.size.width}x${attempt.size.height}@${attempt.range.lower}-${attempt.range.upper}"
+        try {
+            val preview = Surface(previewTexture)
+            previewSurface = preview
+
+            if (!initEglAndShaders(preview)) {
+                diagnosticLog.add("$tag:eglInitFail")
+                runNextAttempt(camera, previewTexture)
+                return
+            }
+
+            val inputTex = SurfaceTexture(oesTextureId).apply {
+                setDefaultBufferSize(attempt.size.width, attempt.size.height)
+                setOnFrameAvailableListener({ st -> processGlFrame(st) }, handler)
+            }
+            glInputTexture = inputTex
+            val analysisSurface = Surface(inputTex)
+            glInputSurface = analysisSurface
+            glFrameCounter = 0
+
+            @Suppress("DEPRECATION")
+            camera.createConstrainedHighSpeedCaptureSession(
+                listOf(analysisSurface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (cameraDevice == null) return
+                        captureSession = session
+                        val hsSession = session as? CameraConstrainedHighSpeedCaptureSession
+                        if (hsSession == null) {
+                            diagnosticLog.add("$tag:notHS")
+                            runNextAttempt(camera, previewTexture)
+                            return
+                        }
+                        try {
+                            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                addTarget(analysisSurface)
+                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, attempt.range)
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            }
+                            hsSession.setRepeatingBurst(
+                                hsSession.createHighSpeedRequestList(builder.build()),
+                                null,
+                                handler
+                            )
+                            currentModeLabel = "HS-GL1"
+                            emitModeInfo(isHighSpeed = true)
+                        } catch (e: Exception) {
+                            diagnosticLog.add("$tag:req(${shortErr(e)})")
+                            runNextAttempt(camera, previewTexture)
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        diagnosticLog.add("$tag:cfgFail")
+                        runNextAttempt(camera, previewTexture)
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            diagnosticLog.add("$tag:${shortErr(e)}")
+            runNextAttempt(camera, previewTexture)
+        }
+    }
+
+    private fun processGlFrame(st: SurfaceTexture) {
+        if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglContext === EGL14.EGL_NO_CONTEXT) return
+        try {
+            // 1) Analysis pass: offscreen 160x90 grayscale Pbuffer at full 120/240fps
+            EGL14.eglMakeCurrent(eglDisplay, eglPbufferSurface, eglPbufferSurface, eglContext)
+            st.updateTexImage()
+            val timestampNs = st.timestamp
+
+            GLES20.glViewport(0, 0, glWidth, glHeight)
+            GLES20.glUseProgram(glGrayProgram)
+            val posLoc = GLES20.glGetAttribLocation(glGrayProgram, "aPosition")
+            val texLoc = GLES20.glGetAttribLocation(glGrayProgram, "aTexCoord")
+            GLES20.glEnableVertexAttribArray(posLoc)
+            GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
+            GLES20.glEnableVertexAttribArray(texLoc)
+            GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords)
+
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            glReadBuffer.position(0)
+            GLES20.glReadPixels(0, 0, glWidth, glHeight, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, glReadBuffer)
+
+            var p = 0
+            for (i in glLumaBytes.indices) {
+                glLumaBytes[i] = glReadBuffer.get(p)
+                p += 4
+            }
+
+            trackFps()
+            onLumaFrameAvailable?.invoke(glLumaBytes, glWidth, glHeight, timestampNs)
+
+            // 2) Preview pass: render color preview to TextureView throttled to ~30fps
+            val previewStep = (activeRange.upper / 30).coerceAtLeast(1)
+            if (glFrameCounter++ % previewStep == 0 && eglPreviewSurface !== EGL14.EGL_NO_SURFACE) {
+                st.getTransformMatrix(stMatrix)
+                EGL14.eglMakeCurrent(eglDisplay, eglPreviewSurface, eglPreviewSurface, eglContext)
+                EGL14.eglQuerySurface(eglDisplay, eglPreviewSurface, EGL14.EGL_WIDTH, queryDim, 0)
+                val pw = queryDim[0].coerceAtLeast(1)
+                EGL14.eglQuerySurface(eglDisplay, eglPreviewSurface, EGL14.EGL_HEIGHT, queryDim, 0)
+                val ph = queryDim[0].coerceAtLeast(1)
+
+                GLES20.glViewport(0, 0, pw, ph)
+                GLES20.glUseProgram(glColorProgram)
+                val cPosLoc = GLES20.glGetAttribLocation(glColorProgram, "aPosition")
+                val cTexLoc = GLES20.glGetAttribLocation(glColorProgram, "aTexCoord")
+                val matLoc = GLES20.glGetUniformLocation(glColorProgram, "uTexMatrix")
+                GLES20.glUniformMatrix4fv(matLoc, 1, false, stMatrix, 0)
+                GLES20.glEnableVertexAttribArray(cPosLoc)
+                GLES20.glVertexAttribPointer(cPosLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
+                GLES20.glEnableVertexAttribArray(cTexLoc)
+                GLES20.glVertexAttribPointer(cTexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords)
+
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+                EGL14.eglSwapBuffers(eglDisplay, eglPreviewSurface)
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -315,11 +446,8 @@ class HighSpeedCameraController(
                 6
             )
             reader.setOnImageAvailableListener({ ir ->
-                val image = try {
-                    ir.acquireLatestImage()
-                } catch (_: Exception) {
-                    null
-                } ?: return@setOnImageAvailableListener
+                val image = try { ir.acquireLatestImage() } catch (_: Exception) { null }
+                    ?: return@setOnImageAvailableListener
                 try {
                     trackFps()
                     onFrameAvailable(image)
@@ -350,12 +478,15 @@ class HighSpeedCameraController(
                                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                             }
-                            val requestList = hsSession.createHighSpeedRequestList(builder.build())
-                            hsSession.setRepeatingBurst(requestList, null, handler)
+                            hsSession.setRepeatingBurst(
+                                hsSession.createHighSpeedRequestList(builder.build()),
+                                null,
+                                handler
+                            )
                             currentModeLabel = "HS-YUV"
                             emitModeInfo(isHighSpeed = true)
                         } catch (e: Exception) {
-                            diagnosticLog.add("$tag:req(${e.javaClass.simpleName})")
+                            diagnosticLog.add("$tag:req(${shortErr(e)})")
                             runNextAttempt(camera, surfaceTexture)
                         }
                     }
@@ -368,125 +499,8 @@ class HighSpeedCameraController(
                 handler
             )
         } catch (e: Exception) {
-            diagnosticLog.add("$tag:${e.javaClass.simpleName}")
+            diagnosticLog.add("$tag:${shortErr(e)}")
             runNextAttempt(camera, surfaceTexture)
-        }
-    }
-
-    /**
-     * Samsung Galaxy workaround:
-     * Uses TWO PRIVATE SurfaceTexture surfaces (Preview + Offscreen EGL14/GLES20 160x90 Luma readback)
-     * in CameraConstrainedHighSpeedCaptureSession so Samsung's Camera HAL accepts 120/240fps!
-     */
-    private fun tryGlHighSpeedSession(
-        camera: CameraDevice,
-        surfaceTexture: SurfaceTexture,
-        attempt: HsAttempt
-    ) {
-        val handler = backgroundHandler ?: return
-        releaseSessionSurfaces()
-
-        val tag = "GL ${attempt.size.width}x${attempt.size.height}@${attempt.range.lower}-${attempt.range.upper}"
-        try {
-            if (!initEglAndShader()) {
-                diagnosticLog.add("$tag:eglInitFail")
-                runNextAttempt(camera, surfaceTexture)
-                return
-            }
-
-            surfaceTexture.setDefaultBufferSize(attempt.size.width, attempt.size.height)
-            val preview = Surface(surfaceTexture)
-            previewSurface = preview
-
-            val inputTex = SurfaceTexture(oesTextureId).apply {
-                setDefaultBufferSize(attempt.size.width, attempt.size.height)
-                setOnFrameAvailableListener({ st ->
-                    processGlFrame(st)
-                }, handler)
-            }
-            glInputTexture = inputTex
-            val analysisSurface = Surface(inputTex)
-            glInputSurface = analysisSurface
-
-            @Suppress("DEPRECATION")
-            camera.createConstrainedHighSpeedCaptureSession(
-                listOf(preview, analysisSurface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) return
-                        captureSession = session
-                        val hsSession = session as? CameraConstrainedHighSpeedCaptureSession
-                        if (hsSession == null) {
-                            diagnosticLog.add("$tag:notHS")
-                            runNextAttempt(camera, surfaceTexture)
-                            return
-                        }
-                        try {
-                            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                                addTarget(preview)
-                                addTarget(analysisSurface)
-                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, attempt.range)
-                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                            }
-                            val requestList = hsSession.createHighSpeedRequestList(builder.build())
-                            hsSession.setRepeatingBurst(requestList, null, handler)
-                            currentModeLabel = "HS-GL"
-                            emitModeInfo(isHighSpeed = true)
-                        } catch (e: Exception) {
-                            diagnosticLog.add("$tag:req(${e.javaClass.simpleName})")
-                            runNextAttempt(camera, surfaceTexture)
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        diagnosticLog.add("$tag:cfgFail")
-                        runNextAttempt(camera, surfaceTexture)
-                    }
-                },
-                handler
-            )
-        } catch (e: Exception) {
-            diagnosticLog.add("$tag:${e.javaClass.simpleName}")
-            runNextAttempt(camera, surfaceTexture)
-        }
-    }
-
-    private fun processGlFrame(st: SurfaceTexture) {
-        if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglContext === EGL14.EGL_NO_CONTEXT) return
-        try {
-            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
-            st.updateTexImage()
-            val timestampNs = st.timestamp
-
-            GLES20.glViewport(0, 0, glWidth, glHeight)
-            GLES20.glUseProgram(glProgram)
-
-            val posLoc = GLES20.glGetAttribLocation(glProgram, "aPosition")
-            val texLoc = GLES20.glGetAttribLocation(glProgram, "aTexCoord")
-
-            GLES20.glEnableVertexAttribArray(posLoc)
-            GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
-            GLES20.glEnableVertexAttribArray(texLoc)
-            GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords)
-
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-            glReadBuffer.position(0)
-            GLES20.glReadPixels(0, 0, glWidth, glHeight, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, glReadBuffer)
-
-            // R channel contains grayscale luminance from our fragment shader.
-            var p = 0
-            for (i in 0 until glLumaBytes.size) {
-                glLumaBytes[i] = glReadBuffer.get(p)
-                p += 4
-            }
-
-            trackFps()
-            onLumaFrameAvailable?.invoke(glLumaBytes, glWidth, glHeight, timestampNs)
-        } catch (_: Exception) {
         }
     }
 
@@ -514,11 +528,8 @@ class HighSpeedCameraController(
                 4
             )
             reader.setOnImageAvailableListener({ ir ->
-                val image = try {
-                    ir.acquireLatestImage()
-                } catch (_: Exception) {
-                    null
-                } ?: return@setOnImageAvailableListener
+                val image = try { ir.acquireLatestImage() } catch (_: Exception) { null }
+                    ?: return@setOnImageAvailableListener
                 try {
                     trackFps()
                     onFrameAvailable(image)
@@ -562,10 +573,16 @@ class HighSpeedCameraController(
         }
     }
 
+    private fun shortErr(e: Exception): String {
+        val name = e.javaClass.simpleName
+        val msg = e.message?.replace('\n', ' ')?.trim()?.take(80)
+        return if (msg.isNullOrEmpty()) name else "$name: $msg"
+    }
+
     private fun emitModeInfo(isHighSpeed: Boolean) {
         val stdWithDiag = if (!isHighSpeed && diagnosticLog.isNotEmpty()) {
-            val shortDiag = diagnosticLog.take(2).joinToString(", ")
-            "$supportedStandardSummary | 실패: $shortDiag"
+            val shortDiag = diagnosticLog.take(2).joinToString(" | ")
+            "$supportedStandardSummary\n실패: $shortDiag"
         } else {
             "$supportedStandardSummary [$currentModeLabel]"
         }
@@ -640,9 +657,9 @@ class HighSpeedCameraController(
         return chosenSize to preferredRange
     }
 
-    // ---- EGL14 / GLES20 minimal helpers ----
+    // ---- EGL14 / GLES20 helpers ----
 
-    private fun initEglAndShader(): Boolean {
+    private fun initEglAndShaders(preview: Surface): Boolean {
         return try {
             eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
             if (eglDisplay === EGL14.EGL_NO_DISPLAY) return false
@@ -655,7 +672,7 @@ class HighSpeedCameraController(
                 EGL14.EGL_BLUE_SIZE, 8,
                 EGL14.EGL_ALPHA_SIZE, 8,
                 EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT or EGL14.EGL_WINDOW_BIT,
                 EGL14.EGL_NONE
             )
             val configs = arrayOfNulls<EGLConfig>(1)
@@ -663,9 +680,10 @@ class HighSpeedCameraController(
             if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
                 numConfigs[0] <= 0
             ) return false
+            val config = configs[0] ?: return false
 
             val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-            eglContext = EGL14.eglCreateContext(eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+            eglContext = EGL14.eglCreateContext(eglDisplay, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
             if (eglContext === EGL14.EGL_NO_CONTEXT) return false
 
             val pbufferAttribs = intArrayOf(
@@ -673,10 +691,13 @@ class HighSpeedCameraController(
                 EGL14.EGL_HEIGHT, glHeight,
                 EGL14.EGL_NONE
             )
-            eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, configs[0], pbufferAttribs, 0)
-            if (eglSurface === EGL14.EGL_NO_SURFACE) return false
+            eglPbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, config, pbufferAttribs, 0)
+            if (eglPbufferSurface === EGL14.EGL_NO_SURFACE) return false
 
-            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
+            val winAttribs = intArrayOf(EGL14.EGL_NONE)
+            eglPreviewSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, preview, winAttribs, 0)
+
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglPbufferSurface, eglPbufferSurface, eglContext)) return false
 
             val texIds = IntArray(1)
             GLES20.glGenTextures(1, texIds, 0)
@@ -687,17 +708,22 @@ class HighSpeedCameraController(
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-            val vs = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
-            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
-            glProgram = GLES20.glCreateProgram().also {
-                GLES20.glAttachShader(it, vs)
-                GLES20.glAttachShader(it, fs)
-                GLES20.glLinkProgram(it)
-            }
-            glProgram != 0
+            glGrayProgram = linkProgram(VERTEX_SHADER_SIMPLE, FRAGMENT_SHADER_GRAY)
+            glColorProgram = linkProgram(VERTEX_SHADER_MATRIX, FRAGMENT_SHADER_COLOR)
+            glGrayProgram != 0 && glColorProgram != 0
         } catch (_: Exception) {
             releaseGlResources()
             false
+        }
+    }
+
+    private fun linkProgram(vsSrc: String, fsSrc: String): Int {
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSrc)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
+        return GLES20.glCreateProgram().also {
+            GLES20.glAttachShader(it, vs)
+            GLES20.glAttachShader(it, fs)
+            GLES20.glLinkProgram(it)
         }
     }
 
@@ -709,30 +735,26 @@ class HighSpeedCameraController(
     }
 
     private fun releaseGlResources() {
-        try {
-            glInputSurface?.release()
-        } catch (_: Exception) {
-        }
+        try { glInputSurface?.release() } catch (_: Exception) {}
         glInputSurface = null
-        try {
-            glInputTexture?.release()
-        } catch (_: Exception) {
-        }
+        try { glInputTexture?.release() } catch (_: Exception) {}
         glInputTexture = null
 
         if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
             try {
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                if (eglSurface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                if (eglPreviewSurface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglPreviewSurface)
+                if (eglPbufferSurface !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglPbufferSurface)
                 if (eglContext !== EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
                 EGL14.eglTerminate(eglDisplay)
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
         }
         eglDisplay = EGL14.EGL_NO_DISPLAY
         eglContext = EGL14.EGL_NO_CONTEXT
-        eglSurface = EGL14.EGL_NO_SURFACE
-        glProgram = 0
+        eglPbufferSurface = EGL14.EGL_NO_SURFACE
+        eglPreviewSurface = EGL14.EGL_NO_SURFACE
+        glGrayProgram = 0
+        glColorProgram = 0
         oesTextureId = 0
     }
 
@@ -755,7 +777,7 @@ class HighSpeedCameraController(
                 position(0)
             }
 
-        private const val VERTEX_SHADER = """
+        private const val VERTEX_SHADER_SIMPLE = """
             attribute vec4 aPosition;
             attribute vec2 aTexCoord;
             varying vec2 vTexCoord;
@@ -765,7 +787,18 @@ class HighSpeedCameraController(
             }
         """
 
-        private const val FRAGMENT_SHADER = """
+        private const val VERTEX_SHADER_MATRIX = """
+            attribute vec4 aPosition;
+            attribute vec2 aTexCoord;
+            uniform mat4 uTexMatrix;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+            }
+        """
+
+        private const val FRAGMENT_SHADER_GRAY = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
             uniform samplerExternalOES sTexture;
@@ -774,6 +807,16 @@ class HighSpeedCameraController(
                 vec4 c = texture2D(sTexture, vTexCoord);
                 float y = dot(c.rgb, vec3(0.299, 0.587, 0.114));
                 gl_FragColor = vec4(y, y, y, 1.0);
+            }
+        """
+
+        private const val FRAGMENT_SHADER_COLOR = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            uniform samplerExternalOES sTexture;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_FragColor = texture2D(sTexture, vTexCoord);
             }
         """
     }

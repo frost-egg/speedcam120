@@ -96,14 +96,7 @@ class MainActivity : AppCompatActivity() {
             context = this,
             onFrameAvailable = { image ->
                 val result = motionDetector.analyzeFrame(image)
-                stateMachine.process(result)
-
-                // Throttle overlay energy pulses to ~20Hz so UI stays effortless.
-                val now = System.currentTimeMillis()
-                if (now - lastEnergyUiUpdateMs >= 50L) {
-                    lastEnergyUiUpdateMs = now
-                    binding.zoneOverlay.updateEnergy(result.zone1Energy, result.zone2Energy)
-                }
+                dispatchMotionResult(result)
             },
             onFpsUpdated = { fps ->
                 stateMachine.setCurrentFps(fps)
@@ -139,8 +132,23 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        // Enables Samsung Galaxy dual SurfaceTexture (EGL14/GLES20 160x90 Luma) 120/240fps path.
+        cameraController.onLumaFrameAvailable = { luma, width, height, timestampNs ->
+            val result = motionDetector.analyzeLumaBytes(luma, width, height, timestampNs)
+            dispatchMotionResult(result)
+        }
+
         setupUiControls()
         binding.textureView.surfaceTextureListener = surfaceListener
+    }
+
+    private fun dispatchMotionResult(result: com.speedcam120.app.model.ZoneEnergyResult) {
+        stateMachine.process(result)
+        val now = System.currentTimeMillis()
+        if (now - lastEnergyUiUpdateMs >= 50L) {
+            lastEnergyUiUpdateMs = now
+            binding.zoneOverlay.updateEnergy(result.zone1Energy, result.zone2Energy)
+        }
     }
 
     override fun onResume() {
@@ -180,7 +188,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupUiControls() {
-        // Sync initial overlay -> detector
         val initialConfig = ZoneConfig(
             zone1Pos = 0.22f,
             zone2Pos = 0.78f,
@@ -194,9 +201,8 @@ class MainActivity : AppCompatActivity() {
             motionDetector.updateZoneConfig(updated)
         }
 
-        // Distance slider: progress 0..195 -> 0.5m .. 20.0m (step 0.1m)
         binding.seekDistance.max = 195
-        binding.seekDistance.progress = 15 // default 2.0m
+        binding.seekDistance.progress = 15
         updateDistanceValue(2.0)
 
         binding.seekDistance.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -209,9 +215,8 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
 
-        // Sensitivity slider: progress 0..99 -> 1..100
         binding.seekSensitivity.max = 99
-        binding.seekSensitivity.progress = 59 // default 60
+        binding.seekSensitivity.progress = 59
         updateSensitivityValue(60)
 
         binding.seekSensitivity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -223,7 +228,6 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
 
-        // Orientation toggle (vertical bands vs horizontal bands)
         binding.btnOrientation.setOnClickListener {
             val curr = binding.zoneOverlay.zoneConfig
             val nextOrientation = if (curr.orientation == ZoneOrientation.VERTICAL_BANDS) {
@@ -241,7 +245,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Voice / TTS toggle
         binding.btnVoiceToggle.setOnClickListener {
             val next = !announcer.isVoiceEnabled
             announcer.isVoiceEnabled = next
@@ -250,7 +253,6 @@ class MainActivity : AppCompatActivity() {
             binding.btnVoiceToggle.alpha = if (next) 1.0f else 0.65f
         }
 
-        // Reset button
         binding.btnReset.setOnClickListener {
             stateMachine.reset()
             motionDetector.resetBackground()
@@ -259,7 +261,6 @@ class MainActivity : AppCompatActivity() {
             updateStatusHint(DetectionState.IDLE)
         }
 
-        // Collapse/expand bottom control panel
         binding.btnToggleControls.setOnClickListener {
             isSettingsExpanded = !isSettingsExpanded
             binding.panelControlsBody.visibility = if (isSettingsExpanded) View.VISIBLE else View.GONE

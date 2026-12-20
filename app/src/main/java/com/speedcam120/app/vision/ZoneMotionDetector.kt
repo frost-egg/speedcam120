@@ -4,15 +4,17 @@ import android.media.Image
 import com.speedcam120.app.model.ZoneConfig
 import com.speedcam120.app.model.ZoneEnergyResult
 import com.speedcam120.app.model.ZoneOrientation
+import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 /**
  * Ultra-fast luminance (Y-plane) zone motion detector designed for 120/240fps Camera2 frames.
- * - Zero RGB conversion.
- * - Evaluates ONLY pixels inside Zone 1 and Zone 2 ROIs.
- * - Uses Top-K cluster energy diff to reject single-pixel sensor noise.
+ * Supports BOTH:
+ *  - Image (YUV_420_888) direct Y-plane reading
+ *  - Compact grayscale ByteArray from EGL14/GLES20 SurfaceTexture readback (Samsung HS mode)
+ * Includes a global camera-shake guard so handholding doesn't trigger fake speeds.
  */
 class ZoneMotionDetector {
 
@@ -60,14 +62,37 @@ class ZoneMotionDetector {
     }
 
     fun analyzeFrame(image: Image): ZoneEnergyResult {
-        val width = image.width
-        val height = image.height
-        val timestampNs = image.timestamp
         val plane = image.planes[0]
-        val buffer = plane.buffer
-        val rowStride = plane.rowStride
-        val pixelStride = plane.pixelStride
+        return analyzeInternal(
+            width = image.width,
+            height = image.height,
+            timestampNs = image.timestamp,
+            readPixel = { x, y ->
+                val offset = y * plane.rowStride + x * plane.pixelStride
+                val buf: ByteBuffer = plane.buffer
+                if (offset in 0 until buf.limit()) buf.get(offset).toInt() and 0xFF else 0
+            }
+        )
+    }
 
+    fun analyzeLumaBytes(luma: ByteArray, width: Int, height: Int, timestampNs: Long): ZoneEnergyResult {
+        return analyzeInternal(
+            width = width,
+            height = height,
+            timestampNs = timestampNs,
+            readPixel = { x, y ->
+                val offset = y * width + x
+                if (offset in luma.indices) luma[offset].toInt() and 0xFF else 0
+            }
+        )
+    }
+
+    private inline fun analyzeInternal(
+        width: Int,
+        height: Int,
+        timestampNs: Long,
+        readPixel: (x: Int, y: Int) -> Int
+    ): ZoneEnergyResult {
         val cfg = zoneConfig
         if (width != lastWidth || height != lastHeight || needsReset) {
             lastWidth = width
@@ -76,12 +101,10 @@ class ZoneMotionDetector {
             needsReset = false
         }
 
-        // Convert sensitivity (1..100) to pixel luminance delta threshold and zone cluster threshold.
         val normalizedSens = sensitivity / 100f
         val pixelDiffThreshold = (36f - normalizedSens * 24f).toInt().coerceIn(8, 36)
-        val clusterTriggerThreshold = (48f - normalizedSens * 30f).coerceIn(12f, 48f)
+        val clusterTriggerThreshold = (48f - normalizedSens * 30f).toInt().coerceIn(12, 48).toFloat()
 
-        // Coarse grid inside each zone (keeps analysis < 0.2ms even on 1280x720 at 240fps).
         val primarySamples = 8
         val crossSamples = 40
         val totalSamples = primarySamples * crossSamples
@@ -98,12 +121,11 @@ class ZoneMotionDetector {
         val z2Start = (cfg.zone2Pos - halfThick).coerceIn(0f, 1f)
         val z2End = (cfg.zone2Pos + halfThick).coerceIn(0f, 1f)
 
-        val energy1 = computeZoneTopKEnergy(
-            buffer = buffer,
+        val isWarmup = warmupFrames > 0
+
+        val (energy1, activeRatio1) = computeZoneTopKEnergy(
             width = width,
             height = height,
-            rowStride = rowStride,
-            pixelStride = pixelStride,
             primaryStart = z1Start,
             primaryEnd = z1End,
             orientation = cfg.orientation,
@@ -112,15 +134,13 @@ class ZoneMotionDetector {
             prevLuma = prevZone1,
             topBuffer = topBuffer1,
             pixelThreshold = pixelDiffThreshold,
-            isWarmup = warmupFrames > 0
+            isWarmup = isWarmup,
+            readPixel = readPixel
         )
 
-        val energy2 = computeZoneTopKEnergy(
-            buffer = buffer,
+        val (energy2, activeRatio2) = computeZoneTopKEnergy(
             width = width,
             height = height,
-            rowStride = rowStride,
-            pixelStride = pixelStride,
             primaryStart = z2Start,
             primaryEnd = z2End,
             orientation = cfg.orientation,
@@ -129,14 +149,24 @@ class ZoneMotionDetector {
             prevLuma = prevZone2,
             topBuffer = topBuffer2,
             pixelThreshold = pixelDiffThreshold,
-            isWarmup = warmupFrames > 0
+            isWarmup = isWarmup,
+            readPixel = readPixel
         )
 
-        if (warmupFrames > 0) {
+        if (isWarmup) {
             warmupFrames--
+            return ZoneEnergyResult(0f, 0f, false, false, timestampNs)
+        }
+
+        // Camera-shake / global motion guard:
+        // If >40% of BOTH zones jump at the same time (phone panning/shaking in hand), suppress triggers.
+        val isGlobalShake = (activeRatio1 > 0.40f && activeRatio2 > 0.40f) ||
+            (activeRatio1 > 0.65f) || (activeRatio2 > 0.65f)
+
+        if (isGlobalShake) {
             return ZoneEnergyResult(
-                zone1Energy = 0f,
-                zone2Energy = 0f,
+                zone1Energy = energy1,
+                zone2Energy = energy2,
                 zone1Triggered = false,
                 zone2Triggered = false,
                 timestampNs = timestampNs
@@ -152,12 +182,9 @@ class ZoneMotionDetector {
         )
     }
 
-    private fun computeZoneTopKEnergy(
-        buffer: java.nio.ByteBuffer,
+    private inline fun computeZoneTopKEnergy(
         width: Int,
         height: Int,
-        rowStride: Int,
-        pixelStride: Int,
         primaryStart: Float,
         primaryEnd: Float,
         orientation: ZoneOrientation,
@@ -166,8 +193,9 @@ class ZoneMotionDetector {
         prevLuma: IntArray,
         topBuffer: IntArray,
         pixelThreshold: Int,
-        isWarmup: Boolean
-    ): Float {
+        isWarmup: Boolean,
+        readPixel: (x: Int, y: Int) -> Int
+    ): Pair<Float, Float> {
         topBuffer.fill(0)
         var minTopIdx = 0
         var minTopVal = 0
@@ -178,8 +206,7 @@ class ZoneMotionDetector {
         val crossEnd = 0.92f
         val primarySpan = max(0.005f, primaryEnd - primaryStart)
         val crossSpan = crossEnd - crossStart
-
-        val maxLimit = buffer.limit()
+        val total = primarySamples * crossSamples
         val rot = sensorRotationDegrees
 
         for (p in 0 until primarySamples) {
@@ -187,7 +214,6 @@ class ZoneMotionDetector {
             for (c in 0 until crossSamples) {
                 val cNorm = crossStart + (c + 0.5f) / crossSamples * crossSpan
 
-                // Screen-normalized coordinates (0..1) in portrait UI.
                 val sx: Float
                 val sy: Float
                 if (orientation == ZoneOrientation.VERTICAL_BANDS) {
@@ -198,7 +224,6 @@ class ZoneMotionDetector {
                     sy = pNorm
                 }
 
-                // Map portrait screen (sx, sy) -> camera sensor buffer (bx, by).
                 val bxNorm: Float
                 val byNorm: Float
                 when (rot) {
@@ -222,14 +247,8 @@ class ZoneMotionDetector {
 
                 val x = (bxNorm * (width - 1)).toInt().coerceIn(0, width - 1)
                 val y = (byNorm * (height - 1)).toInt().coerceIn(0, height - 1)
-                val offset = y * rowStride + x * pixelStride
 
-                if (offset < 0 || offset >= maxLimit) {
-                    idx++
-                    continue
-                }
-
-                val curr = buffer.get(offset).toInt() and 0xFF
+                val curr = readPixel(x, y)
                 val prev = prevLuma[idx]
                 prevLuma[idx] = curr
                 idx++
@@ -241,7 +260,6 @@ class ZoneMotionDetector {
                     activeClusterCount++
                     if (diff > minTopVal) {
                         topBuffer[minTopIdx] = diff
-                        // Recompute current minimum in topK buffer (K=16, tiny fixed loop).
                         var newMinIdx = 0
                         var newMinVal = topBuffer[0]
                         for (k in 1 until topK) {
@@ -259,13 +277,15 @@ class ZoneMotionDetector {
         }
 
         if (isWarmup || activeClusterCount < 3) {
-            return 0f
+            return 0f to 0f
         }
 
         var sum = 0
         for (k in 0 until topK) {
             sum += topBuffer[k]
         }
-        return sum.toFloat() / min(topK, activeClusterCount).toFloat()
+        val avgTopK = sum.toFloat() / min(topK, activeClusterCount).toFloat()
+        val activeRatio = activeClusterCount.toFloat() / total.toFloat()
+        return avgTopK to activeRatio
     }
 }

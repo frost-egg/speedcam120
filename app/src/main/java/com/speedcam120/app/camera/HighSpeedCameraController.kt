@@ -100,8 +100,8 @@ class HighSpeedCameraController(
     private val stMatrix = FloatArray(16)
     private val queryDim = IntArray(1)
 
-    private val glWidth = 128
-    private val glHeight = 72
+    private val glWidth = 96
+    private val glHeight = 54
     private val glReadBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(glWidth * glHeight * 4).order(ByteOrder.nativeOrder())
     private val glLumaBytes = ByteArray(glWidth * glHeight)
@@ -405,7 +405,7 @@ class HighSpeedCameraController(
         val var120 = candidate.hsRanges.filter { it.upper == 120 && it.lower != 120 }.sortedByDescending { it.lower }
         val var240 = candidate.hsRanges.filter { it.upper >= 240 && it.lower != 240 }.sortedByDescending { it.lower }
 
-        val orderedRanges = (fixed120 + fixed240 + var120 + var240).distinctBy { "${it.lower}-${it.upper}" }
+        val orderedRanges = (fixed240 + var240 + fixed120 + var120).distinctBy { "${it.lower}-${it.upper}" }
         val result = mutableListOf<Pair<Size, Range<Int>>>()
         val seenSizeRange = linkedSetOf<String>()
 
@@ -416,12 +416,19 @@ class HighSpeedCameraController(
             }
         }
 
-        for (r in fixed120) {
+        // Prioritize 240fps first (240 / 2 = ~120fps analyzed even if SurfaceTexture drops every other frame).
+        for (r in fixed240) {
             safeGetHsSizes(candidate.map, r)
                 .firstOrNull { it.width == 1280 && it.height == 720 }
                 ?.let { addPair(it, r) }
         }
         for (r in fixed240) {
+            safeGetHsSizes(candidate.map, r)
+                .filter { it.width * it.height <= 1280 * 720 }
+                .sortedBy { it.width * it.height }
+                .forEach { addPair(it, r) }
+        }
+        for (r in fixed120) {
             safeGetHsSizes(candidate.map, r)
                 .firstOrNull { it.width == 1280 && it.height == 720 }
                 ?.let { addPair(it, r) }
@@ -629,9 +636,10 @@ class HighSpeedCameraController(
         // Force true 120/240fps frame duration & short exposure when manual sensor control is supported.
         if (candidate.hasManualSensorCap) {
             try {
-                val targetFps = range.upper.coerceAtLeast(60)
-                val frameDurationNs = 1_000_000_000L / targetFps
-                val exposureNs = minOf(4_000_000L, frameDurationNs - 500_000L).coerceAtLeast(100_000L)
+                val is240 = range.upper >= 240
+                val frameDurationNs = if (is240) 4_166_666L else 8_333_333L
+                val exposureNs = if (is240) 3_500_000L else 4_000_000L
+                val targetIso = if (is240) 1600 else 800
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                 builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs)
                 builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
@@ -639,7 +647,7 @@ class HighSpeedCameraController(
                 if (isoRange != null) {
                     builder.set(
                         CaptureRequest.SENSOR_SENSITIVITY,
-                        800.coerceIn(isoRange.lower, isoRange.upper)
+                        targetIso.coerceIn(isoRange.lower, isoRange.upper)
                     )
                 }
             } catch (_: Exception) {

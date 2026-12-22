@@ -34,14 +34,15 @@ import java.nio.FloatBuffer
 import kotlin.math.abs
 
 /**
- * Camera2 High-Speed controller targeting 120fps / 240fps on multi-lens Android phones.
+ * Camera2 High-Speed controller targeting true 120fps / 240fps on multi-lens Android phones.
  *
- * Combined fixes:
- *  1) Multi-lens scan across ALL LENS_FACING_BACK cameras + per-lens HUD summary + cross-lens HS fallback.
- *  2) sessionGeneration + isOpening/isClosing guards prevent double-open CAMERA_DISCONNECTED (2) races.
- *  3) Never reuses a closed/disconnected CameraDevice — closes cleanly, waits 250ms, and re-opens fresh.
- *  4) Strict deduplication of (cameraId, size, range, mode) so the same combo is never tried twice.
- *  5) Order per HS lens: HS-GL1 (single SurfaceTexture, EGL verified) -> HS-YUV -> next HS lens -> fresh STD (60/30fps).
+ * Performance optimizations to break past 60Hz VSync ceiling on Galaxy S10e:
+ *  - EGL14.eglSwapInterval(eglDisplay, 0) disables 60Hz VSync stalling on preview swaps.
+ *  - Preview rendering/swap throttled to >= 66ms (~15fps) by wall-clock time; analysis runs every frame.
+ *  - Keeps analysis Pbuffer EGLSurface current by default (avoids per-frame eglMakeCurrent thrash).
+ *  - Caches shader attribute/uniform locations once at init; uses compact 128x72 glReadPixels buffer.
+ *  - Sets AE_ANTIBANDING_MODE=OFF, VIDEO_STABILIZATION=OFF, LENS_OPTICAL_STABILIZATION=OFF.
+ *  - Reports BOTH callback FPS and sensor-timestamp FPS ("센서 Xfps") on the HUD.
  */
 class HighSpeedCameraController(
     private val context: Context,
@@ -87,15 +88,24 @@ class HighSpeedCameraController(
     private var oesTextureId: Int = 0
     private var glInputTexture: SurfaceTexture? = null
     private var glInputSurface: Surface? = null
+
+    // Cached GL attribute/uniform locations (looked up once at shader link time)
+    private var grayPosLoc: Int = -1
+    private var grayTexLoc: Int = -1
+    private var colorPosLoc: Int = -1
+    private var colorTexLoc: Int = -1
+    private var colorMatLoc: Int = -1
+
     private val stMatrix = FloatArray(16)
     private val queryDim = IntArray(1)
 
-    private val glWidth = 160
-    private val glHeight = 90
+    // Compact 128x72 analysis buffer (~36% fewer pixels than 160x90)
+    private val glWidth = 128
+    private val glHeight = 72
     private val glReadBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(glWidth * glHeight * 4).order(ByteOrder.nativeOrder())
     private val glLumaBytes = ByteArray(glWidth * glHeight)
-    private var glFrameCounter = 0
+    private var lastPreviewSwapMs: Long = 0L
 
     // Multi-lens scanning & global attempt queue
     private var rankedRearCandidates: List<RearCameraCandidate> = emptyList()
@@ -110,9 +120,15 @@ class HighSpeedCameraController(
     private var supportedStandardSummary: String = "30fps"
     private val diagnosticLog = mutableListOf<String>()
     private var currentModeLabel: String = ""
+    private var lastIsHighSpeed: Boolean = false
 
+    // Callback FPS & hardware sensor-timestamp FPS tracking
     private var frameCounter = 0
     private var fpsWindowStartMs = 0L
+    private var lastSensorTimestampNs = 0L
+    private var sensorDtSumNs = 0L
+    private var sensorDtCount = 0
+    private var lastReportedSensorFps = 0
 
     private enum class SessionMode { GL1, YUV, STD }
 
@@ -156,7 +172,6 @@ class HighSpeedCameraController(
     fun openCamera(surfaceTexture: SurfaceTexture) {
         startBackgroundThread()
 
-        // Guard against double-open race from onResume() + onSurfaceTextureAvailable().
         if (!isClosing && activeSurfaceTexture === surfaceTexture && (isOpening || cameraDevice != null)) {
             return
         }
@@ -169,6 +184,7 @@ class HighSpeedCameraController(
         activeSurfaceTexture = surfaceTexture
         diagnosticLog.clear()
         attemptCursor = 0
+        resetFpsStats()
 
         closeCurrentCameraOnly()
 
@@ -216,6 +232,16 @@ class HighSpeedCameraController(
         try { previewSurface?.release() } catch (_: Exception) {}
         previewSurface = null
         releaseGlResources()
+    }
+
+    private fun resetFpsStats() {
+        frameCounter = 0
+        fpsWindowStartMs = 0L
+        lastSensorTimestampNs = 0L
+        sensorDtSumNs = 0L
+        sensorDtCount = 0
+        lastReportedSensorFps = 0
+        lastPreviewSwapMs = 0L
     }
 
     private fun scanRearCameras(): List<RearCameraCandidate> {
@@ -278,7 +304,6 @@ class HighSpeedCameraController(
                     )
                 )
             } catch (_: Exception) {
-                // Skip inaccessible vendor-private rear lens IDs
             }
         }
 
@@ -289,13 +314,6 @@ class HighSpeedCameraController(
         )
     }
 
-    /**
-     * Builds a strictly deduplicated global attempt queue:
-     * For each HS-capable rear lens:
-     *  - HS-GL1: 1280x720@120-120 -> 1280x720@240-240 -> smallest other size <= 1280x720
-     *  - HS-YUV: matching best supported size (ImageReader YUV_420_888)
-     * Finally, guaranteed fresh STD fallback on the primary rear lens (60fps -> 30fps).
-     */
     private fun buildFullAttemptQueue(candidates: List<RearCameraCandidate>): List<Attempt> {
         val queue = mutableListOf<Attempt>()
         val seenKeys = linkedSetOf<String>()
@@ -321,7 +339,6 @@ class HighSpeedCameraController(
             }
         }
 
-        // Guaranteed final STD fallback on the highest-ranked rear camera (preferring 60fps -> 30fps).
         val primary = candidates.first()
         val (stdSize, stdRange) = chooseBestStandardMode(primary.map, primary.stdRanges)
         addUnique(primary, stdSize, stdRange, SessionMode.STD)
@@ -345,26 +362,22 @@ class HighSpeedCameraController(
             }
         }
 
-        // 1) Prefer 1280x720@120-120
         for (r in fixed120) {
-            val sizes = safeGetHsSizes(candidate.map, r)
-            sizes.firstOrNull { it.width == 1280 && it.height == 720 }?.let { addPair(it, r) }
+            safeGetHsSizes(candidate.map, r)
+                .firstOrNull { it.width == 1280 && it.height == 720 }
+                ?.let { addPair(it, r) }
         }
-        // 2) Then 1280x720@240-240
         for (r in fixed240) {
-            val sizes = safeGetHsSizes(candidate.map, r)
-            sizes.firstOrNull { it.width == 1280 && it.height == 720 }?.let { addPair(it, r) }
+            safeGetHsSizes(candidate.map, r)
+                .firstOrNull { it.width == 1280 && it.height == 720 }
+                ?.let { addPair(it, r) }
         }
-        // 3) Then smallest other supported size <= 1280x720 (e.g., 640x480)
         for (r in orderedRanges) {
-            val sizes = safeGetHsSizes(candidate.map, r)
+            safeGetHsSizes(candidate.map, r)
                 .filter { it.width * it.height <= 1280 * 720 }
                 .sortedBy { it.width * it.height }
-            for (s in sizes) {
-                addPair(s, r)
-            }
+                .forEach { addPair(it, r) }
         }
-        // 4) Fallback if only >720p exists
         if (result.isEmpty()) {
             for (r in orderedRanges) {
                 safeGetHsSizes(candidate.map, r)
@@ -395,6 +408,7 @@ class HighSpeedCameraController(
         activeCameraId = attempt.candidate.cameraId
         activeSize = attempt.size
         activeRange = attempt.range
+        resetFpsStats()
         onSensorOrientation(attempt.candidate.sensorOrientation)
         supportedStandardSummary = attempt.candidate.stdRanges
             .map { it.upper }
@@ -527,6 +541,35 @@ class HighSpeedCameraController(
         }
     }
 
+    private fun applyHighSpeedRequestTuning(builder: CaptureRequest.Builder, range: Range<Int>) {
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+        builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        // Prevent 60Hz indoor flicker antibanding from clamping shutter to 1/60s.
+        try {
+            builder.set(
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF
+            )
+        } catch (_: Exception) {
+        }
+        // Disable EIS / OIS to reduce frame latency on 120/240fps streams.
+        try {
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            )
+        } catch (_: Exception) {
+        }
+        try {
+            builder.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+            )
+        } catch (_: Exception) {
+        }
+    }
+
     private fun trySingleGlHighSpeedSession(
         gen: Int,
         camera: CameraDevice,
@@ -554,7 +597,6 @@ class HighSpeedCameraController(
             glInputTexture = inputTex
             val analysisSurface = Surface(inputTex)
             glInputSurface = analysisSurface
-            glFrameCounter = 0
 
             @Suppress("DEPRECATION")
             camera.createConstrainedHighSpeedCaptureSession(
@@ -575,9 +617,7 @@ class HighSpeedCameraController(
                         try {
                             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                 addTarget(analysisSurface)
-                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, attempt.range)
-                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                applyHighSpeedRequestTuning(this, attempt.range)
                             }
                             hsSession.setRepeatingBurst(
                                 hsSession.createHighSpeedRequestList(builder.build()),
@@ -585,6 +625,7 @@ class HighSpeedCameraController(
                                 handler
                             )
                             currentModeLabel = "id${attempt.candidate.cameraId} HS-GL1"
+                            lastIsHighSpeed = true
                             emitModeInfo(isHighSpeed = true)
                         } catch (e: Exception) {
                             logAttemptFailure(attempt, shortErr(e))
@@ -630,7 +671,7 @@ class HighSpeedCameraController(
                 val image = try { ir.acquireLatestImage() } catch (_: Exception) { null }
                     ?: return@setOnImageAvailableListener
                 try {
-                    trackFps()
+                    trackFps(image.timestamp)
                     onFrameAvailable(image)
                 } finally {
                     image.close()
@@ -658,9 +699,7 @@ class HighSpeedCameraController(
                             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                 addTarget(preview)
                                 addTarget(reader.surface)
-                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, attempt.range)
-                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                applyHighSpeedRequestTuning(this, attempt.range)
                             }
                             hsSession.setRepeatingBurst(
                                 hsSession.createHighSpeedRequestList(builder.build()),
@@ -668,6 +707,7 @@ class HighSpeedCameraController(
                                 handler
                             )
                             currentModeLabel = "id${attempt.candidate.cameraId} HS-YUV"
+                            lastIsHighSpeed = true
                             emitModeInfo(isHighSpeed = true)
                         } catch (e: Exception) {
                             logAttemptFailure(attempt, shortErr(e))
@@ -713,7 +753,7 @@ class HighSpeedCameraController(
                 val image = try { ir.acquireLatestImage() } catch (_: Exception) { null }
                     ?: return@setOnImageAvailableListener
                 try {
-                    trackFps()
+                    trackFps(image.timestamp)
                     onFrameAvailable(image)
                 } finally {
                     image.close()
@@ -741,6 +781,7 @@ class HighSpeedCameraController(
                             }
                             session.setRepeatingRequest(builder.build(), null, handler)
                             currentModeLabel = "id${attempt.candidate.cameraId} STD"
+                            lastIsHighSpeed = false
                             emitModeInfo(isHighSpeed = false)
                         } catch (e: Exception) {
                             if (isDeadDeviceError(e)) {
@@ -761,7 +802,6 @@ class HighSpeedCameraController(
         } catch (e: Exception) {
             if (isDeadDeviceError(e)) {
                 logAttemptFailure(attempt, shortErr(e))
-                // Re-try STD once on a fresh CameraDevice if it got disconnected.
                 isDeviceDead = true
                 closeCurrentCameraOnly()
                 handler.postDelayed({
@@ -778,18 +818,16 @@ class HighSpeedCameraController(
     private fun processGlFrame(st: SurfaceTexture) {
         if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglContext === EGL14.EGL_NO_CONTEXT || isClosing) return
         try {
-            EGL14.eglMakeCurrent(eglDisplay, eglPbufferSurface, eglPbufferSurface, eglContext)
+            // Analysis Pbuffer stays current by default to avoid per-frame eglMakeCurrent overhead.
             st.updateTexImage()
             val timestampNs = st.timestamp
 
             GLES20.glViewport(0, 0, glWidth, glHeight)
             GLES20.glUseProgram(glGrayProgram)
-            val posLoc = GLES20.glGetAttribLocation(glGrayProgram, "aPosition")
-            val texLoc = GLES20.glGetAttribLocation(glGrayProgram, "aTexCoord")
-            GLES20.glEnableVertexAttribArray(posLoc)
-            GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
-            GLES20.glEnableVertexAttribArray(texLoc)
-            GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords)
+            GLES20.glEnableVertexAttribArray(grayPosLoc)
+            GLES20.glVertexAttribPointer(grayPosLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
+            GLES20.glEnableVertexAttribArray(grayTexLoc)
+            GLES20.glVertexAttribPointer(grayTexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords)
 
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -804,34 +842,37 @@ class HighSpeedCameraController(
                 p += 4
             }
 
-            trackFps()
+            trackFps(timestampNs)
             onLumaFrameAvailable?.invoke(glLumaBytes, glWidth, glHeight, timestampNs)
 
-            val previewStep = (activeRange.upper / 30).coerceAtLeast(1)
-            if (glFrameCounter++ % previewStep == 0 && eglPreviewSurface !== EGL14.EGL_NO_SURFACE) {
+            // Throttle on-screen preview swap to >= 66ms (~15fps) with VSync disabled (swapInterval=0).
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastPreviewSwapMs >= 66L && eglPreviewSurface !== EGL14.EGL_NO_SURFACE) {
+                lastPreviewSwapMs = nowMs
                 st.getTransformMatrix(stMatrix)
-                EGL14.eglMakeCurrent(eglDisplay, eglPreviewSurface, eglPreviewSurface, eglContext)
-                EGL14.eglQuerySurface(eglDisplay, eglPreviewSurface, EGL14.EGL_WIDTH, queryDim, 0)
-                val pw = queryDim[0].coerceAtLeast(1)
-                EGL14.eglQuerySurface(eglDisplay, eglPreviewSurface, EGL14.EGL_HEIGHT, queryDim, 0)
-                val ph = queryDim[0].coerceAtLeast(1)
 
-                GLES20.glViewport(0, 0, pw, ph)
-                GLES20.glUseProgram(glColorProgram)
-                val cPosLoc = GLES20.glGetAttribLocation(glColorProgram, "aPosition")
-                val cTexLoc = GLES20.glGetAttribLocation(glColorProgram, "aTexCoord")
-                val matLoc = GLES20.glGetUniformLocation(glColorProgram, "uTexMatrix")
-                GLES20.glUniformMatrix4fv(matLoc, 1, false, stMatrix, 0)
-                GLES20.glEnableVertexAttribArray(cPosLoc)
-                GLES20.glVertexAttribPointer(cPosLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
-                GLES20.glEnableVertexAttribArray(cTexLoc)
-                GLES20.glVertexAttribPointer(cTexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords)
+                if (EGL14.eglMakeCurrent(eglDisplay, eglPreviewSurface, eglPreviewSurface, eglContext)) {
+                    EGL14.eglQuerySurface(eglDisplay, eglPreviewSurface, EGL14.EGL_WIDTH, queryDim, 0)
+                    val pw = queryDim[0].coerceAtLeast(1)
+                    EGL14.eglQuerySurface(eglDisplay, eglPreviewSurface, EGL14.EGL_HEIGHT, queryDim, 0)
+                    val ph = queryDim[0].coerceAtLeast(1)
 
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                    GLES20.glViewport(0, 0, pw, ph)
+                    GLES20.glUseProgram(glColorProgram)
+                    GLES20.glUniformMatrix4fv(colorMatLoc, 1, false, stMatrix, 0)
+                    GLES20.glEnableVertexAttribArray(colorPosLoc)
+                    GLES20.glVertexAttribPointer(colorPosLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
+                    GLES20.glEnableVertexAttribArray(colorTexLoc)
+                    GLES20.glVertexAttribPointer(colorTexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords)
 
-                EGL14.eglSwapBuffers(eglDisplay, eglPreviewSurface)
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+                    EGL14.eglSwapBuffers(eglDisplay, eglPreviewSurface)
+                    // Immediately restore Pbuffer as the default current surface for the next 120fps frames.
+                    EGL14.eglMakeCurrent(eglDisplay, eglPbufferSurface, eglPbufferSurface, eglContext)
+                }
             }
         } catch (_: Exception) {
         }
@@ -860,11 +901,12 @@ class HighSpeedCameraController(
     }
 
     private fun emitModeInfo(isHighSpeed: Boolean) {
+        val sensorPart = if (lastReportedSensorFps > 0) " | 센서 ${lastReportedSensorFps}fps" else ""
         val stdWithDiag = if (!isHighSpeed && diagnosticLog.isNotEmpty()) {
             val shortDiag = diagnosticLog.take(3).joinToString(" | ")
-            "$supportedStandardSummary\n실패: $shortDiag"
+            "$supportedStandardSummary$sensorPart\n실패: $shortDiag"
         } else {
-            "$supportedStandardSummary [$currentModeLabel]"
+            "$supportedStandardSummary [$currentModeLabel]$sensorPart"
         }
         val info = CameraModeInfo(
             cameraId = activeCameraId ?: "0",
@@ -879,7 +921,17 @@ class HighSpeedCameraController(
         onModeInfoReady(info)
     }
 
-    private fun trackFps() {
+    private fun trackFps(sensorTimestampNs: Long) {
+        if (lastSensorTimestampNs != 0L && sensorTimestampNs > lastSensorTimestampNs) {
+            val dtNs = sensorTimestampNs - lastSensorTimestampNs
+            // Ignore outlier pauses > 0.5s
+            if (dtNs in 1_000_000L..500_000_000L) {
+                sensorDtSumNs += dtNs
+                sensorDtCount++
+            }
+        }
+        lastSensorTimestampNs = sensorTimestampNs
+
         val now = SystemClock.elapsedRealtime()
         if (fpsWindowStartMs == 0L) {
             fpsWindowStartMs = now
@@ -889,10 +941,24 @@ class HighSpeedCameraController(
         frameCounter++
         val elapsed = now - fpsWindowStartMs
         if (elapsed >= 1000L) {
-            val fps = ((frameCounter * 1000.0) / elapsed).toInt()
-            onFpsUpdated(fps)
+            val callbackFps = ((frameCounter * 1000.0) / elapsed).toInt()
+            val avgSensorFps = if (sensorDtCount > 0 && sensorDtSumNs > 0L) {
+                val avgDtNs = sensorDtSumNs.toDouble() / sensorDtCount.toDouble()
+                (1_000_000_000.0 / avgDtNs).toInt()
+            } else {
+                0
+            }
+
+            onFpsUpdated(callbackFps)
+            if (avgSensorFps > 0 && abs(avgSensorFps - lastReportedSensorFps) >= 3) {
+                lastReportedSensorFps = avgSensorFps
+                emitModeInfo(isHighSpeed = lastIsHighSpeed)
+            }
+
             frameCounter = 0
             fpsWindowStartMs = now
+            sensorDtSumNs = 0L
+            sensorDtCount = 0
         }
     }
 
@@ -985,6 +1051,12 @@ class HighSpeedCameraController(
                 return false
             }
 
+            // Kill 60Hz VSync lock on the preview window surface!
+            if (EGL14.eglMakeCurrent(eglDisplay, eglPreviewSurface, eglPreviewSurface, eglContext)) {
+                EGL14.eglSwapInterval(eglDisplay, 0)
+            }
+
+            // Bind the analysis Pbuffer as the default current surface for 120/240fps frames.
             if (!EGL14.eglMakeCurrent(eglDisplay, eglPbufferSurface, eglPbufferSurface, eglContext) ||
                 EGL14.eglGetError() != EGL14.EGL_SUCCESS
             ) {
@@ -1007,6 +1079,13 @@ class HighSpeedCameraController(
                 releaseGlResources()
                 return false
             }
+
+            // Cache attribute & uniform locations once.
+            grayPosLoc = GLES20.glGetAttribLocation(glGrayProgram, "aPosition")
+            grayTexLoc = GLES20.glGetAttribLocation(glGrayProgram, "aTexCoord")
+            colorPosLoc = GLES20.glGetAttribLocation(glColorProgram, "aPosition")
+            colorTexLoc = GLES20.glGetAttribLocation(glColorProgram, "aTexCoord")
+            colorMatLoc = GLES20.glGetUniformLocation(glColorProgram, "uTexMatrix")
             true
         } catch (_: Exception) {
             releaseGlResources()
@@ -1053,6 +1132,11 @@ class HighSpeedCameraController(
         glGrayProgram = 0
         glColorProgram = 0
         oesTextureId = 0
+        grayPosLoc = -1
+        grayTexLoc = -1
+        colorPosLoc = -1
+        colorTexLoc = -1
+        colorMatLoc = -1
     }
 
     companion object {

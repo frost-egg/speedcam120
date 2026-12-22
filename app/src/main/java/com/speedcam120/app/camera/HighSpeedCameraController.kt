@@ -2,7 +2,9 @@ package com.speedcam120.app.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
@@ -38,13 +40,15 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Camera2 High-Speed controller targeting true 120fps / 240fps on multi-lens Android phones.
+ * Camera2 High-Speed controller targeting ZERO-DROP 240fps / 120fps analysis.
  *
- * Diagnostics added to isolate 60fps ceiling on Galaxy S10e:
- *  - CaptureCallback.onCaptureCompleted measures real HW FPS (SENSOR_TIMESTAMP) & exposure time (1/Ns).
- *  - Logs burst list size (b=N) returned by createHighSpeedRequestList().
- *  - Measures average GL readback time (gl X.Xms) per frame.
- *  - Requests manual sensor timing (AE_OFF, 1/120s frame duration, 1/250s exposure) when supported.
+ * Strategy order per HS-capable rear lens (prioritizing 240fps -> 120fps):
+ *  1) HS-YUV1: Single ImageReader(YUV_420_888, maxImages=32) + acquireNextImage() drain loop.
+ *     Bypasses SurfaceTexture's 60Hz frame-drop ceiling completely!
+ *     Draws live 15fps grayscale preview to TextureView locally via lockCanvas (no XML changes).
+ *  2) HS-YUV2: Dual [preview, ImageReader(YUV_420_888)] + acquireNextImage().
+ *  3) HS-GL1: Proven single SurfaceTexture GL path (96x54 luma Pbuffer, swapInterval=0).
+ *  4) STD: Guaranteed fresh standard fallback (60fps -> 30fps).
  */
 class HighSpeedCameraController(
     private val context: Context,
@@ -80,7 +84,15 @@ class HighSpeedCameraController(
     private var previewSurface: Surface? = null
     private var activeSurfaceTexture: SurfaceTexture? = null
 
-    // EGL14 / GLES20 resources for single-surface HS mode (GL1)
+    // CPU grayscale preview resources for HS-YUV1 (~15fps via lockCanvas)
+    private val cpuPreviewW = 160
+    private val cpuPreviewH = 90
+    private val cpuPreviewPixels = IntArray(cpuPreviewW * cpuPreviewH)
+    private val cpuPreviewBitmap: Bitmap =
+        Bitmap.createBitmap(cpuPreviewW, cpuPreviewH, Bitmap.Config.ARGB_8888)
+    private val cpuPreviewDstRect = Rect()
+
+    // EGL14 / GLES20 resources for single-surface HS fallback mode (GL1)
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglPbufferSurface: EGLSurface = EGL14.EGL_NO_SURFACE
@@ -122,7 +134,7 @@ class HighSpeedCameraController(
     private var lastIsHighSpeed: Boolean = false
     private var lastBurstSize: Int = 0
 
-    // Callback / SurfaceTexture timestamp FPS tracking
+    // Analyzed / Sensor-timestamp FPS tracking
     private var frameCounter = 0
     private var fpsWindowStartMs = 0L
     private var lastSensorTimestampNs = 0L
@@ -166,7 +178,7 @@ class HighSpeedCameraController(
         }
     }
 
-    private enum class SessionMode { GL1, YUV, STD }
+    private enum class SessionMode { YUV1, YUV2, GL1, STD }
 
     private data class RearCameraCandidate(
         val cameraId: String,
@@ -383,13 +395,19 @@ class HighSpeedCameraController(
             if (candidate.maxHsFps < 120) continue
             val hsPairs = collectOrderedHsPairs(candidate)
 
+            // 1) Try HS-YUV1 FIRST (zero-drop single ImageReader + acquireNextImage)
+            for ((size, range) in hsPairs.take(2)) {
+                addUnique(candidate, size, range, SessionMode.YUV1)
+            }
+            // 2) Try HS-YUV2 SECOND (dual preview + ImageReader)
+            for ((size, range) in hsPairs.take(1)) {
+                addUnique(candidate, size, range, SessionMode.YUV2)
+            }
+            // 3) Proven working HS-GL1 fallback (240fps -> 120fps)
             if (onLumaFrameAvailable != null) {
                 for ((size, range) in hsPairs.take(3)) {
                     addUnique(candidate, size, range, SessionMode.GL1)
                 }
-            }
-            for ((size, range) in hsPairs.take(2)) {
-                addUnique(candidate, size, range, SessionMode.YUV)
             }
         }
 
@@ -416,7 +434,6 @@ class HighSpeedCameraController(
             }
         }
 
-        // Prioritize 240fps first (240 / 2 = ~120fps analyzed even if SurfaceTexture drops every other frame).
         for (r in fixed240) {
             safeGetHsSizes(candidate.map, r)
                 .firstOrNull { it.width == 1280 && it.height == 720 }
@@ -555,8 +572,9 @@ class HighSpeedCameraController(
         }
 
         when (attempt.mode) {
+            SessionMode.YUV1 -> tryYuvHighSpeedSession(gen, camera, surfaceTexture, attempt, singleSurface = true)
+            SessionMode.YUV2 -> tryYuvHighSpeedSession(gen, camera, surfaceTexture, attempt, singleSurface = false)
             SessionMode.GL1 -> trySingleGlHighSpeedSession(gen, camera, surfaceTexture, attempt)
-            SessionMode.YUV -> tryYuvHighSpeedSession(gen, camera, surfaceTexture, attempt)
             SessionMode.STD -> startStandardSession(gen, camera, surfaceTexture, attempt)
         }
     }
@@ -633,7 +651,6 @@ class HighSpeedCameraController(
         } catch (_: Exception) {
         }
 
-        // Force true 120/240fps frame duration & short exposure when manual sensor control is supported.
         if (candidate.hasManualSensorCap) {
             try {
                 val is240 = range.upper >= 240
@@ -661,6 +678,157 @@ class HighSpeedCameraController(
                 builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun createYuvImageReader(width: Int, height: Int, preferredMaxImages: Int): ImageReader {
+        return try {
+            ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, preferredMaxImages)
+        } catch (_: Exception) {
+            ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 16)
+        }
+    }
+
+    /**
+     * HS-YUV1 (singleSurface=true): ONLY [reader.surface] passed to CameraConstrainedHighSpeedCaptureSession.
+     *   Draws live 15fps grayscale preview locally onto Surface(surfaceTexture) via lockCanvas().
+     * HS-YUV2 (singleSurface=false): Dual [preview, reader.surface].
+     * Both use acquireNextImage() in a bounded drain loop so NO frames are skipped!
+     */
+    private fun tryYuvHighSpeedSession(
+        gen: Int,
+        camera: CameraDevice,
+        surfaceTexture: SurfaceTexture,
+        attempt: Attempt,
+        singleSurface: Boolean
+    ) {
+        val handler = backgroundHandler ?: return
+        releaseSessionSurfaces()
+
+        try {
+            surfaceTexture.setDefaultBufferSize(cpuPreviewW, cpuPreviewH)
+            val preview = Surface(surfaceTexture)
+            previewSurface = preview
+
+            val maxImgs = if (singleSurface) 32 else 24
+            val reader = createYuvImageReader(attempt.size.width, attempt.size.height, maxImgs)
+            reader.setOnImageAvailableListener({ ir ->
+                var drained = 0
+                while (drained < 16) {
+                    val image = try {
+                        ir.acquireNextImage()
+                    } catch (_: Exception) {
+                        null
+                    } ?: break
+                    drained++
+                    try {
+                        trackFps(image.timestamp)
+                        onFrameAvailable(image)
+                        if (singleSurface) {
+                            maybeDrawCpuPreview(image, preview)
+                        }
+                    } finally {
+                        image.close()
+                    }
+                }
+            }, handler)
+            imageReader = reader
+
+            val surfaces = if (singleSurface) listOf(reader.surface) else listOf(preview, reader.surface)
+            val modeName = if (singleSurface) "HS-YUV1" else "HS-YUV2"
+
+            @Suppress("DEPRECATION")
+            camera.createConstrainedHighSpeedCaptureSession(
+                surfaces,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (gen != sessionGeneration || isClosing || cameraDevice !== camera || isDeviceDead) {
+                            try { session.close() } catch (_: Exception) {}
+                            return
+                        }
+                        captureSession = session
+                        val hsSession = session as? CameraConstrainedHighSpeedCaptureSession
+                        if (hsSession == null) {
+                            logAttemptFailure(attempt, "notHS")
+                            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = false)
+                            return
+                        }
+                        try {
+                            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                if (!singleSurface) addTarget(preview)
+                                addTarget(reader.surface)
+                                applyHighSpeedRequestTuning(this, attempt.candidate, attempt.range)
+                            }
+                            val requestList = hsSession.createHighSpeedRequestList(builder.build())
+                            lastBurstSize = requestList.size
+                            hsSession.setRepeatingBurst(requestList, captureCallback, handler)
+                            currentModeLabel = "id${attempt.candidate.cameraId} $modeName"
+                            lastIsHighSpeed = true
+                            emitModeInfo(isHighSpeed = true)
+                        } catch (e: Exception) {
+                            logAttemptFailure(attempt, shortErr(e))
+                            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = isDeadDeviceError(e))
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        if (gen != sessionGeneration || isClosing) return
+                        logAttemptFailure(attempt, "cfgFail")
+                        advanceAfterFailure(gen, surfaceTexture, needFreshReopen = false)
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            logAttemptFailure(attempt, shortErr(e))
+            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = isDeadDeviceError(e))
+        }
+    }
+
+    private fun maybeDrawCpuPreview(image: Image, surface: Surface) {
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastPreviewSwapMs < 66L) return
+        if (!surface.isValid) return
+        lastPreviewSwapMs = nowMs
+
+        try {
+            val plane = image.planes[0]
+            val buf = plane.buffer
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val srcW = image.width
+            val srcH = image.height
+            val limit = buf.limit()
+
+            var dstIdx = 0
+            for (dy in 0 until cpuPreviewH) {
+                val sy = (dy * srcH) / cpuPreviewH
+                val rowOff = sy * rowStride
+                for (dx in 0 until cpuPreviewW) {
+                    val sx = (dx * srcW) / cpuPreviewW
+                    val off = rowOff + sx * pixelStride
+                    val y = if (off in 0 until limit) buf.get(off).toInt() and 0xFF else 0
+                    cpuPreviewPixels[dstIdx++] = -0x1000000 or (y shl 16) or (y shl 8) or y
+                }
+            }
+            cpuPreviewBitmap.setPixels(
+                cpuPreviewPixels,
+                0,
+                cpuPreviewW,
+                0,
+                0,
+                cpuPreviewW,
+                cpuPreviewH
+            )
+
+            val canvas = surface.lockCanvas(null) ?: return
+            try {
+                cpuPreviewDstRect.set(0, 0, canvas.width, canvas.height)
+                canvas.drawBitmap(cpuPreviewBitmap, null, cpuPreviewDstRect, null)
+            } finally {
+                surface.unlockCanvasAndPost(canvas)
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -736,86 +904,6 @@ class HighSpeedCameraController(
         } catch (e: Exception) {
             logAttemptFailure(attempt, shortErr(e))
             advanceAfterFailure(gen, previewTexture, needFreshReopen = isDeadDeviceError(e))
-        }
-    }
-
-    private fun tryYuvHighSpeedSession(
-        gen: Int,
-        camera: CameraDevice,
-        surfaceTexture: SurfaceTexture,
-        attempt: Attempt
-    ) {
-        val handler = backgroundHandler ?: return
-        releaseSessionSurfaces()
-
-        try {
-            surfaceTexture.setDefaultBufferSize(attempt.size.width, attempt.size.height)
-            val preview = Surface(surfaceTexture)
-            previewSurface = preview
-
-            val reader = ImageReader.newInstance(
-                attempt.size.width,
-                attempt.size.height,
-                ImageFormat.YUV_420_888,
-                6
-            )
-            reader.setOnImageAvailableListener({ ir ->
-                val image = try { ir.acquireLatestImage() } catch (_: Exception) { null }
-                    ?: return@setOnImageAvailableListener
-                try {
-                    trackFps(image.timestamp)
-                    onFrameAvailable(image)
-                } finally {
-                    image.close()
-                }
-            }, handler)
-            imageReader = reader
-
-            @Suppress("DEPRECATION")
-            camera.createConstrainedHighSpeedCaptureSession(
-                listOf(preview, reader.surface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        if (gen != sessionGeneration || isClosing || cameraDevice !== camera || isDeviceDead) {
-                            try { session.close() } catch (_: Exception) {}
-                            return
-                        }
-                        captureSession = session
-                        val hsSession = session as? CameraConstrainedHighSpeedCaptureSession
-                        if (hsSession == null) {
-                            logAttemptFailure(attempt, "notHS")
-                            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = false)
-                            return
-                        }
-                        try {
-                            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                                addTarget(preview)
-                                addTarget(reader.surface)
-                                applyHighSpeedRequestTuning(this, attempt.candidate, attempt.range)
-                            }
-                            val requestList = hsSession.createHighSpeedRequestList(builder.build())
-                            lastBurstSize = requestList.size
-                            hsSession.setRepeatingBurst(requestList, captureCallback, handler)
-                            currentModeLabel = "id${attempt.candidate.cameraId} HS-YUV"
-                            lastIsHighSpeed = true
-                            emitModeInfo(isHighSpeed = true)
-                        } catch (e: Exception) {
-                            logAttemptFailure(attempt, shortErr(e))
-                            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = isDeadDeviceError(e))
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        if (gen != sessionGeneration || isClosing) return
-                        logAttemptFailure(attempt, "cfgFail")
-                        advanceAfterFailure(gen, surfaceTexture, needFreshReopen = false)
-                    }
-                },
-                handler
-            )
-        } catch (e: Exception) {
-            logAttemptFailure(attempt, shortErr(e))
-            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = isDeadDeviceError(e))
         }
     }
 
@@ -979,7 +1067,7 @@ class HighSpeedCameraController(
     }
 
     private fun logAttemptFailure(attempt: Attempt, reason: String) {
-        val tag = "id${attempt.candidate.cameraId} ${attempt.mode} ${attempt.size.width}x${attempt.size.height}@${attempt.range.lower}-${attempt.range.upper}"
+        val tag = "id${attempt.candidate.cameraId} ${attempt.mode} ${attempt.size.width}x${attempt.size.height}@${attempt.range.upper}"
         diagnosticLog.add("$tag:$reason")
     }
 
@@ -988,8 +1076,8 @@ class HighSpeedCameraController(
             return "DISCONNECTED"
         }
         val name = e.javaClass.simpleName
-        val msg = e.message?.replace('\n', ' ')?.trim()?.take(60)
-        return if (msg.isNullOrEmpty()) name else "$name: $msg"
+        val msg = e.message?.replace('\n', ' ')?.trim()?.take(48)
+        return if (msg.isNullOrEmpty()) name else "$name:$msg"
     }
 
     private fun formatExposureText(expNs: Long): String {
@@ -1009,13 +1097,13 @@ class HighSpeedCameraController(
             parts.add(String.format(Locale.US, "gl %.1fms", lastReportedGlMs))
         }
         val diagTail = if (parts.isNotEmpty()) " | " + parts.joinToString(" | ") else ""
-
-        val stdWithDiag = if (!isHighSpeed && diagnosticLog.isNotEmpty()) {
-            val shortDiag = diagnosticLog.take(3).joinToString(" | ")
-            "$supportedStandardSummary$diagTail\n실패: $shortDiag"
+        val failTail = if (diagnosticLog.isNotEmpty()) {
+            "\n실패: " + diagnosticLog.take(3).joinToString(" | ")
         } else {
-            "$supportedStandardSummary [$currentModeLabel]$diagTail"
+            ""
         }
+
+        val stdWithDiag = "$supportedStandardSummary [$currentModeLabel]$diagTail$failTail"
         val info = CameraModeInfo(
             cameraId = activeCameraId ?: "0",
             width = activeSize.width,

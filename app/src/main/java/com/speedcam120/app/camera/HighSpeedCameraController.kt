@@ -277,7 +277,7 @@ class HighSpeedCameraController(
         fpsWindowStartMs = 0L
         lastSensorTimestampNs = 0L
         sensorDtSumNs = 0L
-        sensorDtCount = 0L
+        sensorDtCount = 0
         lastReportedSensorFps = 0
         lastHwTimestampNs = 0L
         hwDtSumNs = 0L

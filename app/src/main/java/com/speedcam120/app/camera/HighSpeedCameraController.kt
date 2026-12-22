@@ -95,6 +95,7 @@ class HighSpeedCameraController(
 
     private var grayPosLoc: Int = -1
     private var grayTexLoc: Int = -1
+    private var grayMatLoc: Int = -1
     private var colorPosLoc: Int = -1
     private var colorTexLoc: Int = -1
     private var colorMatLoc: Int = -1
@@ -188,7 +189,14 @@ class HighSpeedCameraController(
         val candidate: RearCameraCandidate,
         val size: Size,
         val range: Range<Int>,
-        val mode: SessionMode
+        val mode: SessionMode,
+        // false = retry the same HS config with auto AE and no manual
+        // sensor keys. Some HALs (e.g. Galaxy S10e) advertise
+        // MANUAL_SENSOR but reject AE_OFF / fixed frame duration inside a
+        // constrained high-speed session; without this retry every HS
+        // attempt fails for the same reason and the app falls back to STD,
+        // which looks like "high-speed unsupported" even when it is not.
+        val useManualSensor: Boolean = true
     )
 
     fun startBackgroundThread() {
@@ -226,8 +234,6 @@ class HighSpeedCameraController(
         attemptCursor = 0
         resetFpsStats()
 
-        closeCurrentCameraOnly()
-
         rankedRearCandidates = scanRearCameras()
         if (rankedRearCandidates.isEmpty()) {
             onError("후면 카메라를 찾을 수 없습니다.")
@@ -239,6 +245,9 @@ class HighSpeedCameraController(
 
         val handler = backgroundHandler ?: return
         handler.post {
+            // Teardown on the GL owner thread too (see closeCamera), queued
+            // ahead of the first attempt so ordering is preserved.
+            closeCurrentCameraOnly()
             if (gen == sessionGeneration && !isClosing) {
                 startAttemptAtCursor(gen, surfaceTexture)
             }
@@ -250,8 +259,19 @@ class HighSpeedCameraController(
         isOpening = false
         isDeviceDead = true
         sessionGeneration++
-        backgroundHandler?.removeCallbacksAndMessages(null)
-        closeCurrentCameraOnly()
+        val handler = backgroundHandler
+        if (handler != null) {
+            // EGL context is current on the background thread and
+            // processGlFrame may be executing there right now. Removing
+            // pending callbacks does not stop the in-flight frame, and
+            // destroying EGL surfaces/context from the calling (main)
+            // thread races with it. Queue the teardown on the GL owner
+            // thread instead: it runs after any in-flight frame finishes.
+            handler.removeCallbacksAndMessages(null)
+            handler.post { closeCurrentCameraOnly() }
+        } else {
+            closeCurrentCameraOnly()
+        }
         activeSurfaceTexture = null
     }
 
@@ -374,10 +394,16 @@ class HighSpeedCameraController(
         val queue = mutableListOf<Attempt>()
         val seenKeys = linkedSetOf<String>()
 
-        fun addUnique(candidate: RearCameraCandidate, size: Size, range: Range<Int>, mode: SessionMode) {
-            val key = "${candidate.cameraId}|${size.width}x${size.height}|${range.lower}-${range.upper}|$mode"
+        fun addUnique(
+            candidate: RearCameraCandidate,
+            size: Size,
+            range: Range<Int>,
+            mode: SessionMode,
+            useManualSensor: Boolean = true
+        ) {
+            val key = "${candidate.cameraId}|${size.width}x${size.height}|${range.lower}-${range.upper}|$mode|manual=$useManualSensor"
             if (seenKeys.add(key)) {
-                queue.add(Attempt(candidate, size, range, mode))
+                queue.add(Attempt(candidate, size, range, mode, useManualSensor))
             }
         }
 
@@ -389,6 +415,14 @@ class HighSpeedCameraController(
             if (onLumaFrameAvailable != null) {
                 for ((size, range) in hsPairs.take(4)) {
                     addUnique(candidate, size, range, SessionMode.GL1)
+                }
+                // Manual-off retries: same lens/size/range, auto AE, no
+                // SENSOR_FRAME_DURATION / EXPOSURE / SENSITIVITY keys.
+                // Only needed when the manual path would actually be taken.
+                if (candidate.hasManualSensorCap) {
+                    for ((size, range) in hsPairs.take(4)) {
+                        addUnique(candidate, size, range, SessionMode.GL1, useManualSensor = false)
+                    }
                 }
             }
         }
@@ -604,7 +638,8 @@ class HighSpeedCameraController(
     private fun applyHighSpeedRequestTuning(
         builder: CaptureRequest.Builder,
         candidate: RearCameraCandidate,
-        range: Range<Int>
+        range: Range<Int>,
+        useManualSensor: Boolean = true
     ) {
         builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
@@ -632,7 +667,7 @@ class HighSpeedCameraController(
         } catch (_: Exception) {
         }
 
-        if (candidate.hasManualSensorCap) {
+        if (candidate.hasManualSensorCap && useManualSensor) {
             try {
                 val is240 = range.upper >= 240
                 val frameDurationNs = if (is240) 4_166_666L else 8_333_333L
@@ -709,12 +744,13 @@ class HighSpeedCameraController(
                         try {
                             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                 addTarget(analysisSurface)
-                                applyHighSpeedRequestTuning(this, attempt.candidate, attempt.range)
+                                applyHighSpeedRequestTuning(this, attempt.candidate, attempt.range, attempt.useManualSensor)
                             }
                             val requestList = hsSession.createHighSpeedRequestList(builder.build())
                             lastBurstSize = requestList.size
                             hsSession.setRepeatingBurst(requestList, captureCallback, handler)
-                            currentModeLabel = "id${attempt.candidate.cameraId} HS-GL1"
+                            currentModeLabel = "id${attempt.candidate.cameraId} HS-GL1" +
+                                if (attempt.useManualSensor) "" else " autoAE"
                             lastIsHighSpeed = true
                             emitModeInfo(isHighSpeed = true)
                         } catch (e: Exception) {
@@ -829,6 +865,12 @@ class HighSpeedCameraController(
         try {
             st.updateTexImage()
             val timestampNs = st.timestamp
+            // Capture the transform once, right after updateTexImage, and
+            // use it for BOTH passes. The gray analysis pass previously
+            // sampled without uTexMatrix while preview used it, so the
+            // analyzed zone coordinates could be flipped/cropped relative
+            // to what the user sees and drags on screen.
+            st.getTransformMatrix(stMatrix)
 
             GLES20.glViewport(0, 0, glWidth, glHeight)
             GLES20.glUseProgram(glGrayProgram)
@@ -836,6 +878,7 @@ class HighSpeedCameraController(
             GLES20.glVertexAttribPointer(grayPosLoc, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
             GLES20.glEnableVertexAttribArray(grayTexLoc)
             GLES20.glVertexAttribPointer(grayTexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoords)
+            GLES20.glUniformMatrix4fv(grayMatLoc, 1, false, stMatrix, 0)
 
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -860,7 +903,6 @@ class HighSpeedCameraController(
             val nowMs = SystemClock.elapsedRealtime()
             if (nowMs - lastPreviewSwapMs >= 66L && eglPreviewSurface !== EGL14.EGL_NO_SURFACE) {
                 lastPreviewSwapMs = nowMs
-                st.getTransformMatrix(stMatrix)
 
                 if (EGL14.eglMakeCurrent(eglDisplay, eglPreviewSurface, eglPreviewSurface, eglContext)) {
                     EGL14.eglQuerySurface(eglDisplay, eglPreviewSurface, EGL14.EGL_WIDTH, queryDim, 0)
@@ -897,7 +939,8 @@ class HighSpeedCameraController(
     }
 
     private fun logAttemptFailure(attempt: Attempt, reason: String) {
-        val tag = "id${attempt.candidate.cameraId} ${attempt.mode} ${attempt.size.width}x${attempt.size.height}@${attempt.range.upper}"
+        val tag = "id${attempt.candidate.cameraId} ${attempt.mode} ${attempt.size.width}x${attempt.size.height}@${attempt.range.upper}" +
+            if (attempt.useManualSensor) "" else "/autoAE"
         diagnosticLog.add("$tag:$reason")
     }
 
@@ -1107,7 +1150,7 @@ class HighSpeedCameraController(
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-            glGrayProgram = linkProgram(VERTEX_SHADER_SIMPLE, FRAGMENT_SHADER_GRAY)
+            glGrayProgram = linkProgram(VERTEX_SHADER_MATRIX, FRAGMENT_SHADER_GRAY)
             glColorProgram = linkProgram(VERTEX_SHADER_MATRIX, FRAGMENT_SHADER_COLOR)
             if (glGrayProgram == 0 || glColorProgram == 0) {
                 releaseGlResources()
@@ -1116,6 +1159,7 @@ class HighSpeedCameraController(
 
             grayPosLoc = GLES20.glGetAttribLocation(glGrayProgram, "aPosition")
             grayTexLoc = GLES20.glGetAttribLocation(glGrayProgram, "aTexCoord")
+            grayMatLoc = GLES20.glGetUniformLocation(glGrayProgram, "uTexMatrix")
             colorPosLoc = GLES20.glGetAttribLocation(glColorProgram, "aPosition")
             colorTexLoc = GLES20.glGetAttribLocation(glColorProgram, "aTexCoord")
             colorMatLoc = GLES20.glGetUniformLocation(glColorProgram, "uTexMatrix")
@@ -1129,17 +1173,42 @@ class HighSpeedCameraController(
     private fun linkProgram(vsSrc: String, fsSrc: String): Int {
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSrc)
         val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
-        return GLES20.glCreateProgram().also {
-            GLES20.glAttachShader(it, vs)
-            GLES20.glAttachShader(it, fs)
-            GLES20.glLinkProgram(it)
+        if (vs == 0 || fs == 0) {
+            if (vs != 0) GLES20.glDeleteShader(vs)
+            if (fs != 0) GLES20.glDeleteShader(fs)
+            return 0
         }
+        val program = GLES20.glCreateProgram()
+        if (program == 0) {
+            GLES20.glDeleteShader(vs)
+            GLES20.glDeleteShader(fs)
+            return 0
+        }
+        GLES20.glAttachShader(program, vs)
+        GLES20.glAttachShader(program, fs)
+        GLES20.glLinkProgram(program)
+        GLES20.glDeleteShader(vs)
+        GLES20.glDeleteShader(fs)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, status, 0)
+        if (status[0] == 0) {
+            GLES20.glDeleteProgram(program)
+            return 0
+        }
+        return program
     }
 
     private fun compileShader(type: Int, src: String): Int {
         val shader = GLES20.glCreateShader(type)
+        if (shader == 0) return 0
         GLES20.glShaderSource(shader, src)
         GLES20.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            GLES20.glDeleteShader(shader)
+            return 0
+        }
         return shader
     }
 
@@ -1167,6 +1236,7 @@ class HighSpeedCameraController(
         oesTextureId = 0
         grayPosLoc = -1
         grayTexLoc = -1
+        grayMatLoc = -1
         colorPosLoc = -1
         colorTexLoc = -1
         colorMatLoc = -1
@@ -1191,15 +1261,6 @@ class HighSpeedCameraController(
                 position(0)
             }
 
-        private const val VERTEX_SHADER_SIMPLE = """
-            attribute vec4 aPosition;
-            attribute vec2 aTexCoord;
-            varying vec2 vTexCoord;
-            void main() {
-                gl_Position = aPosition;
-                vTexCoord = aTexCoord;
-            }
-        """
 
         private const val VERTEX_SHADER_MATRIX = """
             attribute vec4 aPosition;

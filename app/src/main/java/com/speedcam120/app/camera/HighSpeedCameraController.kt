@@ -34,15 +34,14 @@ import java.nio.FloatBuffer
 import kotlin.math.abs
 
 /**
- * Camera2 High-Speed controller targeting 120fps / 240fps on Samsung Galaxy & Pixel devices.
+ * Camera2 High-Speed controller targeting 120fps / 240fps on multi-lens Android phones.
  *
- * Strategy order:
- *  1) GL1: CameraConstrainedHighSpeedCaptureSession with ONLY ONE SurfaceTexture (glInputSurface).
- *     - Fixes Samsung Galaxy IllegalArgumentException when passing two SurfaceTexture surfaces!
- *     - Renders every frame at 120/240fps to a 160x90 grayscale Pbuffer -> glReadPixels luma.
- *     - Renders color preview to TextureView's EGLWindowSurface throttled to ~30fps.
- *  2) YUV: CameraConstrainedHighSpeedCaptureSession with Preview + ImageReader(YUV_420_888).
- *  3) STD: Standard CameraCaptureSession fallback (60fps -> 30fps) with full error diagnostic text.
+ * Combined fixes:
+ *  1) Multi-lens scan across ALL LENS_FACING_BACK cameras + per-lens HUD summary + cross-lens HS fallback.
+ *  2) sessionGeneration + isOpening/isClosing guards prevent double-open CAMERA_DISCONNECTED (2) races.
+ *  3) Never reuses a closed/disconnected CameraDevice — closes cleanly, waits 250ms, and re-opens fresh.
+ *  4) Strict deduplication of (cameraId, size, range, mode) so the same combo is never tried twice.
+ *  5) Order per HS lens: HS-GL1 (single SurfaceTexture, EGL verified) -> HS-YUV -> next HS lens -> fresh STD (60/30fps).
  */
 class HighSpeedCameraController(
     private val context: Context,
@@ -60,10 +59,23 @@ class HighSpeedCameraController(
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
 
+    @Volatile
+    private var sessionGeneration: Int = 0
+
+    @Volatile
+    private var isOpening: Boolean = false
+
+    @Volatile
+    private var isClosing: Boolean = false
+
+    @Volatile
+    private var isDeviceDead: Boolean = false
+
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var previewSurface: Surface? = null
+    private var activeSurfaceTexture: SurfaceTexture? = null
 
     // EGL14 / GLES20 resources for single-surface HS mode (GL1)
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -85,24 +97,42 @@ class HighSpeedCameraController(
     private val glLumaBytes = ByteArray(glWidth * glHeight)
     private var glFrameCounter = 0
 
+    // Multi-lens scanning & global attempt queue
+    private var rankedRearCandidates: List<RearCameraCandidate> = emptyList()
+    private var attemptQueue: List<Attempt> = emptyList()
+    private var attemptCursor: Int = 0
+    private var eglFailedPermanentlyForRun: Boolean = false
+
     private var activeCameraId: String? = null
     private var activeSize: Size = Size(1280, 720)
     private var activeRange: Range<Int> = Range(30, 30)
     private var supportedHighSpeedSummary: String = "없음"
     private var supportedStandardSummary: String = "30fps"
     private val diagnosticLog = mutableListOf<String>()
-
-    private var hsAttempts: List<HsAttempt> = emptyList()
-    private var hsAttemptIndex = 0
     private var currentModeLabel: String = ""
 
     private var frameCounter = 0
     private var fpsWindowStartMs = 0L
 
-    private data class HsAttempt(
+    private enum class SessionMode { GL1, YUV, STD }
+
+    private data class RearCameraCandidate(
+        val cameraId: String,
+        val hasConstrainedHsCap: Boolean,
+        val maxHsFps: Int,
+        val has720pHs: Boolean,
+        val hsRanges: List<Range<Int>>,
+        val stdRanges: List<Range<Int>>,
+        val map: StreamConfigurationMap,
+        val sensorOrientation: Int,
+        val summaryLabel: String
+    )
+
+    private data class Attempt(
+        val candidate: RearCameraCandidate,
         val size: Size,
         val range: Range<Int>,
-        val useSingleGlSurface: Boolean
+        val mode: SessionMode
     )
 
     fun startBackgroundThread() {
@@ -123,84 +153,58 @@ class HighSpeedCameraController(
         backgroundHandler = null
     }
 
-    @SuppressLint("MissingPermission")
     fun openCamera(surfaceTexture: SurfaceTexture) {
         startBackgroundThread()
+
+        // Guard against double-open race from onResume() + onSurfaceTextureAvailable().
+        if (!isClosing && activeSurfaceTexture === surfaceTexture && (isOpening || cameraDevice != null)) {
+            return
+        }
+
+        val gen = ++sessionGeneration
+        isClosing = false
+        isOpening = false
+        isDeviceDead = false
+        eglFailedPermanentlyForRun = false
+        activeSurfaceTexture = surfaceTexture
         diagnosticLog.clear()
-        hsAttemptIndex = 0
+        attemptCursor = 0
 
-        try {
-            val cameraId = selectRearCameraId() ?: run {
-                onError("후면 카메라를 찾을 수 없습니다.")
-                return
+        closeCurrentCameraOnly()
+
+        rankedRearCandidates = scanRearCameras()
+        if (rankedRearCandidates.isEmpty()) {
+            onError("후면 카메라를 찾을 수 없습니다.")
+            return
+        }
+
+        supportedHighSpeedSummary = rankedRearCandidates.joinToString(" ") { it.summaryLabel }
+        attemptQueue = buildFullAttemptQueue(rankedRearCandidates)
+
+        val handler = backgroundHandler ?: return
+        handler.post {
+            if (gen == sessionGeneration && !isClosing) {
+                startAttemptAtCursor(gen, surfaceTexture)
             }
-            activeCameraId = cameraId
-
-            val characteristics = cameraManager.getCameraCharacteristics(cameraId)
-            val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-            onSensorOrientation(sensorOrientation)
-
-            val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: run {
-                onError("카메라 스트림 구성 정보를 읽을 수 없습니다.")
-                return
-            }
-
-            val hsRanges = safeGetHighSpeedRanges(map)
-            supportedHighSpeedSummary = if (hsRanges.isEmpty()) {
-                "미지원"
-            } else {
-                hsRanges.map { it.upper }.distinct().sortedDescending().joinToString("/") { "$it" } + "fps"
-            }
-
-            val stdRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                ?.toList() ?: emptyList()
-            supportedStandardSummary = stdRanges
-                .map { it.upper }
-                .distinct()
-                .sortedDescending()
-                .joinToString("/") { "$it" } + "fps"
-
-            hsAttempts = buildHighSpeedAttemptPlan(map, hsRanges)
-
-            cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    cameraDevice = camera
-                    runNextAttempt(camera, surfaceTexture)
-                }
-
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraDevice = null
-                }
-
-                override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    cameraDevice = null
-                    onError("카메라 오류 (코드: $error)")
-                }
-            }, backgroundHandler)
-        } catch (e: CameraAccessException) {
-            onError("카메라 접근 실패: ${e.message}")
-        } catch (e: Exception) {
-            onError("카메라 초기화 실패: ${e.message}")
         }
     }
 
     fun closeCamera() {
-        try {
-            captureSession?.stopRepeating()
-        } catch (_: Exception) {
-        }
-        try {
-            captureSession?.close()
-        } catch (_: Exception) {
-        }
+        isClosing = true
+        isOpening = false
+        isDeviceDead = true
+        sessionGeneration++
+        backgroundHandler?.removeCallbacksAndMessages(null)
+        closeCurrentCameraOnly()
+        activeSurfaceTexture = null
+    }
+
+    private fun closeCurrentCameraOnly() {
+        try { captureSession?.stopRepeating() } catch (_: Exception) {}
+        try { captureSession?.close() } catch (_: Exception) {}
         captureSession = null
 
-        try {
-            cameraDevice?.close()
-        } catch (_: Exception) {
-        }
+        try { cameraDevice?.close() } catch (_: Exception) {}
         cameraDevice = null
 
         releaseSessionSurfaces()
@@ -214,95 +218,332 @@ class HighSpeedCameraController(
         releaseGlResources()
     }
 
-    private fun buildHighSpeedAttemptPlan(
-        map: StreamConfigurationMap,
-        hsRanges: List<Range<Int>>
-    ): List<HsAttempt> {
-        val candidates = hsRanges
-            .filter { it.upper >= 120 }
-            .distinctBy { "${it.lower}-${it.upper}" }
-            .sortedWith(
-                compareByDescending<Range<Int>> {
-                    when {
-                        it.upper == 120 -> 300
-                        it.upper >= 240 -> 240
-                        else -> it.upper
+    private fun scanRearCameras(): List<RearCameraCandidate> {
+        val list = mutableListOf<RearCameraCandidate>()
+        val cameraIds = try {
+            cameraManager.cameraIdList
+        } catch (_: Exception) {
+            return emptyList()
+        }
+
+        for (id in cameraIds) {
+            try {
+                val chars = cameraManager.getCameraCharacteristics(id)
+                if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) {
+                    continue
+                }
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+                val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                val hasHsCap = caps.contains(
+                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO
+                )
+
+                val hsRanges = safeGetHighSpeedRanges(map)
+                val maxHsFps = hsRanges.maxOfOrNull { it.upper } ?: 0
+                val has720pHs = hsRanges.any { range ->
+                    range.upper >= 120 && try {
+                        map.getHighSpeedVideoSizesFor(range)?.any { it.width == 1280 && it.height == 720 } == true
+                    } catch (_: Exception) {
+                        false
                     }
                 }
-                    .thenByDescending { it.lower == it.upper }
-                    .thenByDescending { it.lower }
-            )
 
-        val uniquePairs = linkedMapOf<String, Pair<Size, Range<Int>>>()
-        for (range in candidates) {
-            val sizes = try {
-                map.getHighSpeedVideoSizesFor(range)?.toList() ?: emptyList()
-            } catch (_: Exception) {
-                emptyList()
-            }
-            val sortedSizes = sizes.sortedBy {
-                val px = it.width * it.height
-                when {
-                    it.width == 1280 && it.height == 720 -> 0
-                    px <= 1280 * 720 -> 1000 + abs(px - 1280 * 720)
-                    else -> 2_000_000 + px
+                val stdRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                    ?.toList() ?: emptyList()
+
+                val fpsSummary = if (hsRanges.isEmpty() || maxHsFps < 120) {
+                    "id$id:미지원"
+                } else {
+                    val fpsText = hsRanges
+                        .map { it.upper }
+                        .filter { it >= 60 }
+                        .distinct()
+                        .sortedDescending()
+                        .joinToString("/") { "$it" }
+                    "id$id:${fpsText}fps"
                 }
-            }
-            for (s in sortedSizes.take(2)) {
-                val key = "${s.width}x${s.height}@${range.lower}-${range.upper}"
-                uniquePairs.putIfAbsent(key, s to range)
+
+                list.add(
+                    RearCameraCandidate(
+                        cameraId = id,
+                        hasConstrainedHsCap = hasHsCap,
+                        maxHsFps = maxHsFps,
+                        has720pHs = has720pHs,
+                        hsRanges = hsRanges,
+                        stdRanges = stdRanges,
+                        map = map,
+                        sensorOrientation = sensorOrientation,
+                        summaryLabel = fpsSummary
+                    )
+                )
+            } catch (_: Exception) {
+                // Skip inaccessible vendor-private rear lens IDs
             }
         }
 
-        val pairs = uniquePairs.values.toList()
-        val attempts = mutableListOf<HsAttempt>()
-        if (onLumaFrameAvailable != null) {
-            for ((s, r) in pairs.take(4)) {
-                attempts.add(HsAttempt(s, r, useSingleGlSurface = true))
-            }
-        }
-        for ((s, r) in pairs.take(3)) {
-            attempts.add(HsAttempt(s, r, useSingleGlSurface = false))
-        }
-        return attempts
-    }
-
-    private fun runNextAttempt(camera: CameraDevice, surfaceTexture: SurfaceTexture) {
-        if (hsAttemptIndex < hsAttempts.size) {
-            val attempt = hsAttempts[hsAttemptIndex++]
-            activeSize = attempt.size
-            activeRange = attempt.range
-            if (attempt.useSingleGlSurface) {
-                trySingleGlHighSpeedSession(camera, surfaceTexture, attempt)
-            } else {
-                tryYuvHighSpeedSession(camera, surfaceTexture, attempt)
-            }
-        } else {
-            fallbackToStandard(camera, surfaceTexture)
-        }
+        return list.sortedWith(
+            compareByDescending<RearCameraCandidate> { it.hasConstrainedHsCap && it.maxHsFps >= 120 }
+                .thenByDescending { it.maxHsFps }
+                .thenByDescending { it.has720pHs }
+        )
     }
 
     /**
-     * Single-surface GL High-Speed mode:
-     * Feeds ONLY ONE SurfaceTexture (glInputSurface) into CameraConstrainedHighSpeedCaptureSession.
-     * Avoids Samsung Galaxy IllegalArgumentException caused by passing 2 SurfaceTexture surfaces!
+     * Builds a strictly deduplicated global attempt queue:
+     * For each HS-capable rear lens:
+     *  - HS-GL1: 1280x720@120-120 -> 1280x720@240-240 -> smallest other size <= 1280x720
+     *  - HS-YUV: matching best supported size (ImageReader YUV_420_888)
+     * Finally, guaranteed fresh STD fallback on the primary rear lens (60fps -> 30fps).
      */
+    private fun buildFullAttemptQueue(candidates: List<RearCameraCandidate>): List<Attempt> {
+        val queue = mutableListOf<Attempt>()
+        val seenKeys = linkedSetOf<String>()
+
+        fun addUnique(candidate: RearCameraCandidate, size: Size, range: Range<Int>, mode: SessionMode) {
+            val key = "${candidate.cameraId}|${size.width}x${size.height}|${range.lower}-${range.upper}|$mode"
+            if (seenKeys.add(key)) {
+                queue.add(Attempt(candidate, size, range, mode))
+            }
+        }
+
+        for (candidate in candidates) {
+            if (candidate.maxHsFps < 120) continue
+            val hsPairs = collectOrderedHsPairs(candidate)
+
+            if (onLumaFrameAvailable != null) {
+                for ((size, range) in hsPairs.take(3)) {
+                    addUnique(candidate, size, range, SessionMode.GL1)
+                }
+            }
+            for ((size, range) in hsPairs.take(2)) {
+                addUnique(candidate, size, range, SessionMode.YUV)
+            }
+        }
+
+        // Guaranteed final STD fallback on the highest-ranked rear camera (preferring 60fps -> 30fps).
+        val primary = candidates.first()
+        val (stdSize, stdRange) = chooseBestStandardMode(primary.map, primary.stdRanges)
+        addUnique(primary, stdSize, stdRange, SessionMode.STD)
+        return queue
+    }
+
+    private fun collectOrderedHsPairs(candidate: RearCameraCandidate): List<Pair<Size, Range<Int>>> {
+        val fixed120 = candidate.hsRanges.filter { it.lower == 120 && it.upper == 120 }
+        val fixed240 = candidate.hsRanges.filter { it.lower == 240 && it.upper == 240 }
+        val var120 = candidate.hsRanges.filter { it.upper == 120 && it.lower != 120 }.sortedByDescending { it.lower }
+        val var240 = candidate.hsRanges.filter { it.upper >= 240 && it.lower != 240 }.sortedByDescending { it.lower }
+
+        val orderedRanges = (fixed120 + fixed240 + var120 + var240).distinctBy { "${it.lower}-${it.upper}" }
+        val result = mutableListOf<Pair<Size, Range<Int>>>()
+        val seenSizeRange = linkedSetOf<String>()
+
+        fun addPair(size: Size, range: Range<Int>) {
+            val k = "${size.width}x${size.height}@${range.lower}-${range.upper}"
+            if (seenSizeRange.add(k)) {
+                result.add(size to range)
+            }
+        }
+
+        // 1) Prefer 1280x720@120-120
+        for (r in fixed120) {
+            val sizes = safeGetHsSizes(candidate.map, r)
+            sizes.firstOrNull { it.width == 1280 && it.height == 720 }?.let { addPair(it, r) }
+        }
+        // 2) Then 1280x720@240-240
+        for (r in fixed240) {
+            val sizes = safeGetHsSizes(candidate.map, r)
+            sizes.firstOrNull { it.width == 1280 && it.height == 720 }?.let { addPair(it, r) }
+        }
+        // 3) Then smallest other supported size <= 1280x720 (e.g., 640x480)
+        for (r in orderedRanges) {
+            val sizes = safeGetHsSizes(candidate.map, r)
+                .filter { it.width * it.height <= 1280 * 720 }
+                .sortedBy { it.width * it.height }
+            for (s in sizes) {
+                addPair(s, r)
+            }
+        }
+        // 4) Fallback if only >720p exists
+        if (result.isEmpty()) {
+            for (r in orderedRanges) {
+                safeGetHsSizes(candidate.map, r)
+                    .minByOrNull { it.width * it.height }
+                    ?.let { addPair(it, r) }
+            }
+        }
+        return result
+    }
+
+    private fun startAttemptAtCursor(gen: Int, surfaceTexture: SurfaceTexture) {
+        if (gen != sessionGeneration || isClosing) return
+
+        while (attemptCursor < attemptQueue.size) {
+            val candidateAttempt = attemptQueue[attemptCursor]
+            if (candidateAttempt.mode == SessionMode.GL1 && eglFailedPermanentlyForRun) {
+                attemptCursor++
+                continue
+            }
+            break
+        }
+
+        val attempt = attemptQueue.getOrNull(attemptCursor) ?: run {
+            onError("사용 가능한 카메라 세션을 시작할 수 없습니다.")
+            return
+        }
+
+        activeCameraId = attempt.candidate.cameraId
+        activeSize = attempt.size
+        activeRange = attempt.range
+        onSensorOrientation(attempt.candidate.sensorOrientation)
+        supportedStandardSummary = attempt.candidate.stdRanges
+            .map { it.upper }
+            .distinct()
+            .sortedDescending()
+            .joinToString("/") { "$it" } + "fps"
+
+        val existingCamera = cameraDevice
+        val canReuseCamera = existingCamera != null &&
+            !isDeviceDead &&
+            existingCamera.id == attempt.candidate.cameraId
+
+        if (canReuseCamera && existingCamera != null) {
+            configureAttemptOnCamera(gen, existingCamera, surfaceTexture, attempt)
+        } else {
+            closeCurrentCameraOnly()
+            openCameraFreshForAttempt(gen, surfaceTexture, attempt)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCameraFreshForAttempt(
+        gen: Int,
+        surfaceTexture: SurfaceTexture,
+        attempt: Attempt
+    ) {
+        if (gen != sessionGeneration || isClosing || isOpening) return
+        val handler = backgroundHandler ?: return
+        isOpening = true
+        isDeviceDead = false
+
+        try {
+            cameraManager.openCamera(attempt.candidate.cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    isOpening = false
+                    if (gen != sessionGeneration || isClosing) {
+                        try { camera.close() } catch (_: Exception) {}
+                        return
+                    }
+                    cameraDevice = camera
+                    isDeviceDead = false
+                    configureAttemptOnCamera(gen, camera, surfaceTexture, attempt)
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    isOpening = false
+                    try { camera.close() } catch (_: Exception) {}
+                    if (gen != sessionGeneration || isClosing) return
+                    if (cameraDevice === camera) cameraDevice = null
+                    isDeviceDead = true
+                    logAttemptFailure(attempt, "DISCONNECTED")
+                    advanceAfterFailure(gen, surfaceTexture, needFreshReopen = true)
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    isOpening = false
+                    try { camera.close() } catch (_: Exception) {}
+                    if (gen != sessionGeneration || isClosing) return
+                    if (cameraDevice === camera) cameraDevice = null
+                    isDeviceDead = true
+                    logAttemptFailure(attempt, "openErr($error)")
+                    advanceAfterFailure(gen, surfaceTexture, needFreshReopen = true)
+                }
+            }, handler)
+        } catch (e: Exception) {
+            isOpening = false
+            isDeviceDead = true
+            logAttemptFailure(attempt, shortErr(e))
+            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = true)
+        }
+    }
+
+    private fun configureAttemptOnCamera(
+        gen: Int,
+        camera: CameraDevice,
+        surfaceTexture: SurfaceTexture,
+        attempt: Attempt
+    ) {
+        if (gen != sessionGeneration || isClosing) return
+        if (cameraDevice !== camera || isDeviceDead) {
+            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = true)
+            return
+        }
+
+        when (attempt.mode) {
+            SessionMode.GL1 -> trySingleGlHighSpeedSession(gen, camera, surfaceTexture, attempt)
+            SessionMode.YUV -> tryYuvHighSpeedSession(gen, camera, surfaceTexture, attempt)
+            SessionMode.STD -> startStandardSession(gen, camera, surfaceTexture, attempt)
+        }
+    }
+
+    private fun advanceAfterFailure(
+        gen: Int,
+        surfaceTexture: SurfaceTexture,
+        needFreshReopen: Boolean
+    ) {
+        if (gen != sessionGeneration || isClosing) return
+        val handler = backgroundHandler ?: return
+
+        val failedAttempt = attemptQueue.getOrNull(attemptCursor)
+        attemptCursor++
+
+        if (needFreshReopen) {
+            isDeviceDead = true
+            closeCurrentCameraOnly()
+            handler.postDelayed({
+                if (gen == sessionGeneration && !isClosing) {
+                    startAttemptAtCursor(gen, surfaceTexture)
+                }
+            }, 250L)
+        } else {
+            releaseSessionSurfaces()
+            val nextAttempt = attemptQueue.getOrNull(attemptCursor)
+            val switchingLens = failedAttempt != null && nextAttempt != null &&
+                failedAttempt.candidate.cameraId != nextAttempt.candidate.cameraId
+            if (switchingLens) {
+                closeCurrentCameraOnly()
+                handler.postDelayed({
+                    if (gen == sessionGeneration && !isClosing) {
+                        startAttemptAtCursor(gen, surfaceTexture)
+                    }
+                }, 250L)
+            } else {
+                handler.post {
+                    if (gen == sessionGeneration && !isClosing) {
+                        startAttemptAtCursor(gen, surfaceTexture)
+                    }
+                }
+            }
+        }
+    }
+
     private fun trySingleGlHighSpeedSession(
+        gen: Int,
         camera: CameraDevice,
         previewTexture: SurfaceTexture,
-        attempt: HsAttempt
+        attempt: Attempt
     ) {
         val handler = backgroundHandler ?: return
         releaseSessionSurfaces()
 
-        val tag = "GL1 ${attempt.size.width}x${attempt.size.height}@${attempt.range.lower}-${attempt.range.upper}"
         try {
             val preview = Surface(previewTexture)
             previewSurface = preview
 
             if (!initEglAndShaders(preview)) {
-                diagnosticLog.add("$tag:eglInitFail")
-                runNextAttempt(camera, previewTexture)
+                eglFailedPermanentlyForRun = true
+                logAttemptFailure(attempt, "eglInitFail")
+                advanceAfterFailure(gen, previewTexture, needFreshReopen = false)
                 return
             }
 
@@ -320,12 +561,15 @@ class HighSpeedCameraController(
                 listOf(analysisSurface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) return
+                        if (gen != sessionGeneration || isClosing || cameraDevice !== camera || isDeviceDead) {
+                            try { session.close() } catch (_: Exception) {}
+                            return
+                        }
                         captureSession = session
                         val hsSession = session as? CameraConstrainedHighSpeedCaptureSession
                         if (hsSession == null) {
-                            diagnosticLog.add("$tag:notHS")
-                            runNextAttempt(camera, previewTexture)
+                            logAttemptFailure(attempt, "notHS")
+                            advanceAfterFailure(gen, previewTexture, needFreshReopen = false)
                             return
                         }
                         try {
@@ -340,31 +584,200 @@ class HighSpeedCameraController(
                                 null,
                                 handler
                             )
-                            currentModeLabel = "HS-GL1"
+                            currentModeLabel = "id${attempt.candidate.cameraId} HS-GL1"
                             emitModeInfo(isHighSpeed = true)
                         } catch (e: Exception) {
-                            diagnosticLog.add("$tag:req(${shortErr(e)})")
-                            runNextAttempt(camera, previewTexture)
+                            logAttemptFailure(attempt, shortErr(e))
+                            advanceAfterFailure(gen, previewTexture, needFreshReopen = isDeadDeviceError(e))
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        diagnosticLog.add("$tag:cfgFail")
-                        runNextAttempt(camera, previewTexture)
+                        if (gen != sessionGeneration || isClosing) return
+                        logAttemptFailure(attempt, "cfgFail")
+                        advanceAfterFailure(gen, previewTexture, needFreshReopen = false)
                     }
                 },
                 handler
             )
         } catch (e: Exception) {
-            diagnosticLog.add("$tag:${shortErr(e)}")
-            runNextAttempt(camera, previewTexture)
+            logAttemptFailure(attempt, shortErr(e))
+            advanceAfterFailure(gen, previewTexture, needFreshReopen = isDeadDeviceError(e))
+        }
+    }
+
+    private fun tryYuvHighSpeedSession(
+        gen: Int,
+        camera: CameraDevice,
+        surfaceTexture: SurfaceTexture,
+        attempt: Attempt
+    ) {
+        val handler = backgroundHandler ?: return
+        releaseSessionSurfaces()
+
+        try {
+            surfaceTexture.setDefaultBufferSize(attempt.size.width, attempt.size.height)
+            val preview = Surface(surfaceTexture)
+            previewSurface = preview
+
+            val reader = ImageReader.newInstance(
+                attempt.size.width,
+                attempt.size.height,
+                ImageFormat.YUV_420_888,
+                6
+            )
+            reader.setOnImageAvailableListener({ ir ->
+                val image = try { ir.acquireLatestImage() } catch (_: Exception) { null }
+                    ?: return@setOnImageAvailableListener
+                try {
+                    trackFps()
+                    onFrameAvailable(image)
+                } finally {
+                    image.close()
+                }
+            }, handler)
+            imageReader = reader
+
+            @Suppress("DEPRECATION")
+            camera.createConstrainedHighSpeedCaptureSession(
+                listOf(preview, reader.surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (gen != sessionGeneration || isClosing || cameraDevice !== camera || isDeviceDead) {
+                            try { session.close() } catch (_: Exception) {}
+                            return
+                        }
+                        captureSession = session
+                        val hsSession = session as? CameraConstrainedHighSpeedCaptureSession
+                        if (hsSession == null) {
+                            logAttemptFailure(attempt, "notHS")
+                            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = false)
+                            return
+                        }
+                        try {
+                            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                addTarget(preview)
+                                addTarget(reader.surface)
+                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, attempt.range)
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            }
+                            hsSession.setRepeatingBurst(
+                                hsSession.createHighSpeedRequestList(builder.build()),
+                                null,
+                                handler
+                            )
+                            currentModeLabel = "id${attempt.candidate.cameraId} HS-YUV"
+                            emitModeInfo(isHighSpeed = true)
+                        } catch (e: Exception) {
+                            logAttemptFailure(attempt, shortErr(e))
+                            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = isDeadDeviceError(e))
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        if (gen != sessionGeneration || isClosing) return
+                        logAttemptFailure(attempt, "cfgFail")
+                        advanceAfterFailure(gen, surfaceTexture, needFreshReopen = false)
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            logAttemptFailure(attempt, shortErr(e))
+            advanceAfterFailure(gen, surfaceTexture, needFreshReopen = isDeadDeviceError(e))
+        }
+    }
+
+    private fun startStandardSession(
+        gen: Int,
+        camera: CameraDevice,
+        surfaceTexture: SurfaceTexture,
+        attempt: Attempt
+    ) {
+        val handler = backgroundHandler ?: return
+        releaseSessionSurfaces()
+
+        try {
+            surfaceTexture.setDefaultBufferSize(attempt.size.width, attempt.size.height)
+            val preview = Surface(surfaceTexture)
+            previewSurface = preview
+
+            val reader = ImageReader.newInstance(
+                attempt.size.width,
+                attempt.size.height,
+                ImageFormat.YUV_420_888,
+                4
+            )
+            reader.setOnImageAvailableListener({ ir ->
+                val image = try { ir.acquireLatestImage() } catch (_: Exception) { null }
+                    ?: return@setOnImageAvailableListener
+                try {
+                    trackFps()
+                    onFrameAvailable(image)
+                } finally {
+                    image.close()
+                }
+            }, handler)
+            imageReader = reader
+
+            @Suppress("DEPRECATION")
+            camera.createCaptureSession(
+                listOf(preview, reader.surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (gen != sessionGeneration || isClosing || cameraDevice !== camera || isDeviceDead) {
+                            try { session.close() } catch (_: Exception) {}
+                            return
+                        }
+                        captureSession = session
+                        try {
+                            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                                addTarget(preview)
+                                addTarget(reader.surface)
+                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, attempt.range)
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            }
+                            session.setRepeatingRequest(builder.build(), null, handler)
+                            currentModeLabel = "id${attempt.candidate.cameraId} STD"
+                            emitModeInfo(isHighSpeed = false)
+                        } catch (e: Exception) {
+                            if (isDeadDeviceError(e)) {
+                                advanceAfterFailure(gen, surfaceTexture, needFreshReopen = true)
+                            } else {
+                                onError("카메라 캡처 시작 실패: ${e.message}")
+                            }
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        if (gen != sessionGeneration || isClosing) return
+                        onError("일반 카메라 세션 구성에 실패했습니다.")
+                    }
+                },
+                handler
+            )
+        } catch (e: Exception) {
+            if (isDeadDeviceError(e)) {
+                logAttemptFailure(attempt, shortErr(e))
+                // Re-try STD once on a fresh CameraDevice if it got disconnected.
+                isDeviceDead = true
+                closeCurrentCameraOnly()
+                handler.postDelayed({
+                    if (gen == sessionGeneration && !isClosing) {
+                        openCameraFreshForAttempt(gen, surfaceTexture, attempt)
+                    }
+                }, 250L)
+            } else {
+                onError("폴백 카메라 구성 실패: ${e.message}")
+            }
         }
     }
 
     private fun processGlFrame(st: SurfaceTexture) {
-        if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglContext === EGL14.EGL_NO_CONTEXT) return
+        if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglContext === EGL14.EGL_NO_CONTEXT || isClosing) return
         try {
-            // 1) Analysis pass: offscreen 160x90 grayscale Pbuffer at full 120/240fps
             EGL14.eglMakeCurrent(eglDisplay, eglPbufferSurface, eglPbufferSurface, eglContext)
             st.updateTexImage()
             val timestampNs = st.timestamp
@@ -394,7 +807,6 @@ class HighSpeedCameraController(
             trackFps()
             onLumaFrameAvailable?.invoke(glLumaBytes, glWidth, glHeight, timestampNs)
 
-            // 2) Preview pass: render color preview to TextureView throttled to ~30fps
             val previewStep = (activeRange.upper / 30).coerceAtLeast(1)
             if (glFrameCounter++ % previewStep == 0 && eglPreviewSurface !== EGL14.EGL_NO_SURFACE) {
                 st.getTransformMatrix(stMatrix)
@@ -425,163 +837,31 @@ class HighSpeedCameraController(
         }
     }
 
-    private fun tryYuvHighSpeedSession(
-        camera: CameraDevice,
-        surfaceTexture: SurfaceTexture,
-        attempt: HsAttempt
-    ) {
-        val handler = backgroundHandler ?: return
-        releaseSessionSurfaces()
-
-        val tag = "YUV ${attempt.size.width}x${attempt.size.height}@${attempt.range.lower}-${attempt.range.upper}"
-        try {
-            surfaceTexture.setDefaultBufferSize(attempt.size.width, attempt.size.height)
-            val preview = Surface(surfaceTexture)
-            previewSurface = preview
-
-            val reader = ImageReader.newInstance(
-                attempt.size.width,
-                attempt.size.height,
-                ImageFormat.YUV_420_888,
-                6
-            )
-            reader.setOnImageAvailableListener({ ir ->
-                val image = try { ir.acquireLatestImage() } catch (_: Exception) { null }
-                    ?: return@setOnImageAvailableListener
-                try {
-                    trackFps()
-                    onFrameAvailable(image)
-                } finally {
-                    image.close()
-                }
-            }, handler)
-            imageReader = reader
-
-            @Suppress("DEPRECATION")
-            camera.createConstrainedHighSpeedCaptureSession(
-                listOf(preview, reader.surface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) return
-                        captureSession = session
-                        val hsSession = session as? CameraConstrainedHighSpeedCaptureSession
-                        if (hsSession == null) {
-                            diagnosticLog.add("$tag:notHS")
-                            runNextAttempt(camera, surfaceTexture)
-                            return
-                        }
-                        try {
-                            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                                addTarget(preview)
-                                addTarget(reader.surface)
-                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, attempt.range)
-                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                            }
-                            hsSession.setRepeatingBurst(
-                                hsSession.createHighSpeedRequestList(builder.build()),
-                                null,
-                                handler
-                            )
-                            currentModeLabel = "HS-YUV"
-                            emitModeInfo(isHighSpeed = true)
-                        } catch (e: Exception) {
-                            diagnosticLog.add("$tag:req(${shortErr(e)})")
-                            runNextAttempt(camera, surfaceTexture)
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        diagnosticLog.add("$tag:cfgFail")
-                        runNextAttempt(camera, surfaceTexture)
-                    }
-                },
-                handler
-            )
-        } catch (e: Exception) {
-            diagnosticLog.add("$tag:${shortErr(e)}")
-            runNextAttempt(camera, surfaceTexture)
+    private fun isDeadDeviceError(e: Exception): Boolean {
+        if (e is CameraAccessException && e.reason == CameraAccessException.CAMERA_DISCONNECTED) {
+            return true
         }
+        val msg = e.message?.lowercase() ?: ""
+        return msg.contains("closed") || msg.contains("disconnected")
     }
 
-    private fun fallbackToStandard(camera: CameraDevice, surfaceTexture: SurfaceTexture) {
-        releaseSessionSurfaces()
-        val cameraId = activeCameraId ?: return
-        val handler = backgroundHandler ?: return
-        try {
-            val chars = cameraManager.getCameraCharacteristics(cameraId)
-            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
-            val stdRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-                ?.toList() ?: emptyList()
-            val choice = chooseBestStandardMode(map, stdRanges)
-            activeSize = choice.first
-            activeRange = choice.second
-
-            surfaceTexture.setDefaultBufferSize(activeSize.width, activeSize.height)
-            val preview = Surface(surfaceTexture)
-            previewSurface = preview
-
-            val reader = ImageReader.newInstance(
-                activeSize.width,
-                activeSize.height,
-                ImageFormat.YUV_420_888,
-                4
-            )
-            reader.setOnImageAvailableListener({ ir ->
-                val image = try { ir.acquireLatestImage() } catch (_: Exception) { null }
-                    ?: return@setOnImageAvailableListener
-                try {
-                    trackFps()
-                    onFrameAvailable(image)
-                } finally {
-                    image.close()
-                }
-            }, handler)
-            imageReader = reader
-
-            @Suppress("DEPRECATION")
-            camera.createCaptureSession(
-                listOf(preview, reader.surface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) return
-                        captureSession = session
-                        try {
-                            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                                addTarget(preview)
-                                addTarget(reader.surface)
-                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, activeRange)
-                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                            }
-                            session.setRepeatingRequest(builder.build(), null, handler)
-                            currentModeLabel = "STD"
-                            emitModeInfo(isHighSpeed = false)
-                        } catch (e: Exception) {
-                            onError("카메라 캡처 시작 실패: ${e.message}")
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        onError("카메라 세션 구성에 실패했습니다.")
-                    }
-                },
-                handler
-            )
-        } catch (e: Exception) {
-            onError("폴백 카메라 구성 실패: ${e.message}")
-        }
+    private fun logAttemptFailure(attempt: Attempt, reason: String) {
+        val tag = "id${attempt.candidate.cameraId} ${attempt.mode} ${attempt.size.width}x${attempt.size.height}@${attempt.range.lower}-${attempt.range.upper}"
+        diagnosticLog.add("$tag:$reason")
     }
 
     private fun shortErr(e: Exception): String {
+        if (e is CameraAccessException && e.reason == CameraAccessException.CAMERA_DISCONNECTED) {
+            return "DISCONNECTED"
+        }
         val name = e.javaClass.simpleName
-        val msg = e.message?.replace('\n', ' ')?.trim()?.take(80)
+        val msg = e.message?.replace('\n', ' ')?.trim()?.take(60)
         return if (msg.isNullOrEmpty()) name else "$name: $msg"
     }
 
     private fun emitModeInfo(isHighSpeed: Boolean) {
         val stdWithDiag = if (!isHighSpeed && diagnosticLog.isNotEmpty()) {
-            val shortDiag = diagnosticLog.take(2).joinToString(" | ")
+            val shortDiag = diagnosticLog.take(3).joinToString(" | ")
             "$supportedStandardSummary\n실패: $shortDiag"
         } else {
             "$supportedStandardSummary [$currentModeLabel]"
@@ -616,19 +896,17 @@ class HighSpeedCameraController(
         }
     }
 
-    private fun selectRearCameraId(): String? {
-        for (id in cameraManager.cameraIdList) {
-            val chars = cameraManager.getCameraCharacteristics(id)
-            if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
-                return id
-            }
-        }
-        return cameraManager.cameraIdList.firstOrNull()
-    }
-
     private fun safeGetHighSpeedRanges(map: StreamConfigurationMap): List<Range<Int>> {
         return try {
             map.highSpeedVideoFpsRanges?.toList() ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun safeGetHsSizes(map: StreamConfigurationMap, range: Range<Int>): List<Size> {
+        return try {
+            map.getHighSpeedVideoSizesFor(range)?.toList() ?: emptyList()
         } catch (_: Exception) {
             emptyList()
         }
@@ -684,7 +962,10 @@ class HighSpeedCameraController(
 
             val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
             eglContext = EGL14.eglCreateContext(eglDisplay, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-            if (eglContext === EGL14.EGL_NO_CONTEXT) return false
+            if (eglContext === EGL14.EGL_NO_CONTEXT || EGL14.eglGetError() != EGL14.EGL_SUCCESS) {
+                releaseGlResources()
+                return false
+            }
 
             val pbufferAttribs = intArrayOf(
                 EGL14.EGL_WIDTH, glWidth,
@@ -692,12 +973,24 @@ class HighSpeedCameraController(
                 EGL14.EGL_NONE
             )
             eglPbufferSurface = EGL14.eglCreatePbufferSurface(eglDisplay, config, pbufferAttribs, 0)
-            if (eglPbufferSurface === EGL14.EGL_NO_SURFACE) return false
+            if (eglPbufferSurface === EGL14.EGL_NO_SURFACE || EGL14.eglGetError() != EGL14.EGL_SUCCESS) {
+                releaseGlResources()
+                return false
+            }
 
             val winAttribs = intArrayOf(EGL14.EGL_NONE)
             eglPreviewSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, preview, winAttribs, 0)
+            if (eglPreviewSurface === EGL14.EGL_NO_SURFACE || EGL14.eglGetError() != EGL14.EGL_SUCCESS) {
+                releaseGlResources()
+                return false
+            }
 
-            if (!EGL14.eglMakeCurrent(eglDisplay, eglPbufferSurface, eglPbufferSurface, eglContext)) return false
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglPbufferSurface, eglPbufferSurface, eglContext) ||
+                EGL14.eglGetError() != EGL14.EGL_SUCCESS
+            ) {
+                releaseGlResources()
+                return false
+            }
 
             val texIds = IntArray(1)
             GLES20.glGenTextures(1, texIds, 0)
@@ -710,7 +1003,11 @@ class HighSpeedCameraController(
 
             glGrayProgram = linkProgram(VERTEX_SHADER_SIMPLE, FRAGMENT_SHADER_GRAY)
             glColorProgram = linkProgram(VERTEX_SHADER_MATRIX, FRAGMENT_SHADER_COLOR)
-            glGrayProgram != 0 && glColorProgram != 0
+            if (glGrayProgram == 0 || glColorProgram == 0) {
+                releaseGlResources()
+                return false
+            }
+            true
         } catch (_: Exception) {
             releaseGlResources()
             false
